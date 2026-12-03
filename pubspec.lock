@@ -297,10 +297,10 @@ packages:
     dependency: "direct main"
     description:
       name: freerasp
-      sha256: "9e63fbff77ff10556a21bd6eb6afe4e176a1a278c3048d6c2752108eb24b8401"
+      sha256: "3e08cffb19631cac6b2c681111137e55adddc4189c7e02e79ba9608a918bde68"
       url: "https://pub.dev"
     source: hosted
-    version: "9.0.0"
+    version: "9.1.0"
   freezed:
     dependency: "direct dev"
     description:
