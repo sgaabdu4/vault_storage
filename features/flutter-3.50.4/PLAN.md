@@ -1,10 +1,10 @@
 # Move the workflows and the example to Flutter 3.50.4
 
-Status: Ready
+Status: Complete
 
 ## Outcome + scope
 
-The workflows use Flutter 3.50.4, and the example no longer lists `flutter_localizations`, which it does not use from that release on. Non-goals: the package version, a release, the lowest Flutter version of the package, and library code.
+The workflows use Flutter 3.50.4, and the example no longer lists `flutter_localizations`, which it does not use from Flutter 3.50.2 on. Non-goals: the package version, a release, the lowest Flutter version of the package, and library code.
 Journeys: N/A — no taps, typed fields, screens or messages change.
 
 ## Sources + coverage
@@ -16,7 +16,7 @@ Deliverables: None
 
 Owners: `.github/workflows/flutter.yml` and `.github/workflows/publish.yml` name the Flutter release; `example/pubspec.yaml` and `example/pubspec.lock` hold the packages of the example.
 Same cause: N/A — a move to a newer tool release, no wrong behaviour.
-Single source: The Flutter release stands in both workflow files; all five places move together. No other file names it.
+Single source: The Flutter release stands in both workflow files; all five places move together. No other file sets it.
 
 ## Decisions + authorization
 
@@ -26,8 +26,8 @@ Authority: The owner asked on 2026-12-24 for all repairs in the projects. A merg
 
 ## Acceptance + steps
 
-- [ ] Logic: the example builds its texts without `flutter_localizations` → `example/test/core/widgets_accessibility_test.dart` and `example/test/app/my_app_test.dart::selecting a stored key from the dropdown retrieves its value` pass on Flutter 3.50.4.
-- [ ] Logic: the package keeps its behaviour → N/A — no library code changes; all package tests pass on Flutter 3.50.4.
+- [x] Logic: the example builds its texts without `flutter_localizations` → `example/test/core/widgets_accessibility_test.dart` and `example/test/app/my_app_test.dart::selecting a stored key from the dropdown retrieves its value` pass on Flutter 3.50.4.
+- [x] Logic: the package keeps its behaviour → N/A — no library code changes; all package tests pass on Flutter 3.50.4.
 
 ## Baseline + execution
 
@@ -45,12 +45,12 @@ N/A — no visible surface changes.
 
 ## Verification
 
-Result: Pending
-Evidence: Pending
+Result: Passed
+Evidence: On Flutter 3.50.4 `dart analyze --fatal-infos .` reports nothing, 468 package tests and 19 example tests pass, `flutter pub get --enforce-lockfile` keeps both lock files, and `python3 .hooks/hard-eng.py check --base origin/main` passes. A separate reviewer also built the example for the web.
 E2E: N/A — no journey changes; the app's own tests cover its screens.
 Real service: N/A — no outside service is called.
 AI calls: N/A — none.
-Retro: Pending
+Retro: None — no failed check or correction of the change.
 
 Delivery target: Merge
-Delivery: Pending
+Delivery: Pending — pull request to `main`; the merge publishes nothing.
