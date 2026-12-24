@@ -63,7 +63,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: "3.50.0"
+          flutter-version: "3.50.4"
           cache: true
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -128,7 +128,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: "3.50.0"
+          flutter-version: "3.50.4"
           cache: true
       - name: Add the web platform folder
         working-directory: example
@@ -151,7 +151,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: "3.50.0"
+          flutter-version: "3.50.4"
           cache: true
       - name: Run the secrecy tests in Chrome
         run: flutter test --platform chrome test/src/error_message_secrecy_test.dart
@@ -170,7 +170,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: "3.50.0"
+          flutter-version: "3.50.4"
           cache: true
 
       - name: Cache Flutter dependencies

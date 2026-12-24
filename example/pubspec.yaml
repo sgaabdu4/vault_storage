@@ -4,12 +4,10 @@ publish_to: "none"
 
 environment:
   sdk: ">=3.13.0 <4.0.0"
-  flutter: ">=3.47.0"
+  flutter: ">=3.50.2"
 
 dependencies:
   flutter:
-    sdk: flutter
-  flutter_localizations:
     sdk: flutter
   intl: ^0.20.3
   vault_storage:
