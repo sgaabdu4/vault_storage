@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import unquote, urljoin, urlparse
 
+from dependency_graph import nested_package_patterns
 from generated_marks import (
     folder_prefix,
     generated_sources,
@@ -20,15 +21,21 @@ from generated_marks import (
 from project_files import GIT_LISTING
 
 if TYPE_CHECKING:
-    from gate_config import Group, JsonObject
+    from gate_config import Gate, Group, JsonObject
 
-SETTINGS_FILES = (
-    ".dart-decimaterc",
-    ".dart-decimaterc.json",
-    ".dart-decimaterc.jsonc",
-    "dart-decimate.toml",
-    ".dart-decimate.toml",
-)
+BOUNDARY_SCAN = ["dart-decimate", "check", ".", "--boundary-violations", "--strict"]
+
+
+def boundary_gate(name: str) -> "Gate":
+    """The generated boundary gate, recorded from Dart Decimate's own report (#1332)."""
+    path = f"coverage/dart-decimate-{name.replace(':', '-')}.json"
+    return {
+        "name": name,
+        "role": "boundaries",
+        "command": [*BOUNDARY_SCAN, "--format", "json"],
+        "report": {"type": "dart-decimate", "path": path, "stdout": True},
+    }
+
 
 DartAnalyzer = TypedDict(
     "DartAnalyzer",
@@ -349,17 +356,6 @@ def dart_options(path: Path) -> DartOptions:
     return cast(DartOptions, options)
 
 
-def nested_package_patterns(
-    group: "Group", groups: "list[Group]", role: str = "types"
-) -> frozenset[str]:
-    from dependency_graph import child_groups
-
-    return frozenset(
-        f"{PurePosixPath(child['path']).relative_to(group['path'])}/**"
-        for child in child_groups(group, role, groups)
-    )
-
-
 def localization_file(options: object) -> PurePosixPath | None:
     """The main file that gen-l10n writes, relative to its package."""
     if not isinstance(options, dict) or options.get("synthetic-package", False):
@@ -367,6 +363,23 @@ def localization_file(options: object) -> PurePosixPath | None:
     folder = options.get("output-dir", options.get("arb-dir", "lib/l10n"))
     name = options.get("output-localization-file", "app_localizations.dart")
     return PurePosixPath(str(folder), PurePosixPath(str(name)).name)
+
+
+def _arb_dir(options: object) -> str:
+    folder = options.get("arb-dir") if isinstance(options, dict) else None
+    return str(folder or "lib/l10n")
+
+
+def localization_arbs(directory: Path, options: object) -> list[Path]:
+    """The `.arb` files whose locales gen-l10n writes for a package folder: those on disk directly in the `arb-dir` of its l10n.yaml options."""
+    return sorted((directory / _arb_dir(options)).glob("*.arb"))
+
+
+def localization_template(options: object) -> PurePosixPath | None:
+    """The `template-arb-file` of l10n.yaml options, relative to its package; None when it would lie outside the package."""
+    name = options.get("template-arb-file") if isinstance(options, dict) else None
+    path = PurePosixPath(_arb_dir(options), str(name or "app_en.arb"))
+    return None if path.is_absolute() or ".." in path.parts else path
 
 
 def localization_main(directory: Path) -> PurePosixPath | None:
@@ -606,8 +619,15 @@ def has_dart_file(directory: Path, prefix: str) -> bool:
 
 
 def scans_here(command: list[str]) -> bool:
-    """A `dart-decimate check` of the folder the command runs in; `./` names it as `.` does."""
-    return command[:2] == ["dart-decimate", "check"] and command[2:3] in (["."], ["./"])
+    """A `dart-decimate check` of the folder the command runs in, named by a plain word or `--root`."""
+    if command[:2] != ["dart-decimate", "check"]:
+        return False
+    from decimate_resolved import scanned_folder
+
+    try:
+        return scanned_folder(command) == "."
+    except IndexError:
+        return False
 
 
 def validate_dart_boundaries(
@@ -615,22 +635,16 @@ def validate_dart_boundaries(
 ) -> None:
     if not scans_here(command):
         return
-    from tool_setup import managed_command
+    from decimate_resolved import UNREADABLE, printed_config
+    from fallow_report import option
 
     try:
-        output = subprocess.check_output(
-            managed_command(["dart-decimate", "config", ".", "--format", "json"]),
-            cwd=directory,
-            text=True,
-            timeout=timeout,
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as error:
-        lines = (error.stderr or error.output or "").strip().splitlines()
+        settings = printed_config(directory, option(command, "--config"), timeout)
+    except ValueError as error:
+        lines = str(error).removeprefix(UNREADABLE).splitlines()
         raise ValueError(
             f"{directory.name}: dart-decimate config failed: " + " ".join(lines[-3:])
         ) from error
-    settings = json.loads(output)["config"]
     boundaries = settings.get("boundaries")
     if (
         not isinstance(boundaries, list)
@@ -653,6 +667,8 @@ def validate_dart_boundaries(
             "prefixes in the package's Dart Decimate settings file; if the package "
             "has none, make .dart-decimaterc.json for it"
         )
+    from decimate_resolved import SETTINGS_FILES
+
     settings_file = next(
         (name for name in SETTINGS_FILES if (directory / name).exists()),
         "the Dart Decimate settings file",
@@ -667,7 +683,7 @@ def validate_dart_boundaries(
     validate_crap_limit(settings, f"{directory.name}: {settings_file}")
 
 
-def validate_crap_limit(settings: "JsonObject", where: str) -> None:
+def validate_crap_limit(settings: dict[str, object], where: str) -> None:
     from fallow_report import HEALTH_LIMITS
 
     max_crap = HEALTH_LIMITS["max_crap_threshold"]
@@ -761,6 +777,7 @@ def judged_once(
     root: Path, source: "Group", groups: "list[Group]", timeout: float
 ) -> bool:
     from gate_config import dart_scan_includes_boundaries
+    from gate_schedule import runs_here
     from resolved_settings import validate_resolved
     from tool_setup import managed_command, quick_mode
 
@@ -788,7 +805,7 @@ def judged_once(
             None,
             nested_package_patterns(source, groups),
         )
-        if not quick_mode():
+        if not quick_mode() and runs_here(scans[0]):
             validate_dart_boundaries(
                 managed_command(scans[0]["command"], directory), directory, timeout
             )
@@ -839,13 +856,55 @@ def package_roots(directory: Path, selectors: list[str], timeout: float) -> list
     command = ["dart-decimate", "workspaces", ".", "--format", "json"]
     for selector in selectors:
         command += ["--workspace", selector]
-    output = subprocess.check_output(
-        managed_command(command, directory),
-        cwd=directory,
-        text=True,
-        timeout=timeout,
+
+    def listed() -> list[str]:
+        output = subprocess.check_output(
+            managed_command(command, directory),
+            cwd=directory,
+            text=True,
+            timeout=timeout,
+        )
+        return sorted(item["root"] or "." for item in json.loads(output)["workspaces"])
+
+    from decimate_resolved import decimate_inputs, kept_read
+
+    inputs = decimate_inputs(directory)
+    key = (
+        None
+        if inputs is None
+        else ("workspaces", *inputs, *tree_digests(directory), *command)
     )
-    return sorted(item["root"] or "." for item in json.loads(output)["workspaces"])
+    return list(kept_read(key, listed))
+
+
+def tree_digests(directory: Path) -> list[str]:
+    """Every `pubspec.yaml` and `.gitignore` below a folder and each `.gitignore` above it up to the repository, with their bytes: what a package listing reads."""
+    from decimate_resolved import file_digest
+
+    found = []
+    folder = directory.resolve()
+    for place in folder.parents:
+        found.append(f"{place / '.gitignore'}={file_digest(place / '.gitignore')}")
+        if (place / ".git").exists():
+            found.append(f"exclude={file_digest(place / '.git/info/exclude')}")
+            break
+    for place, folders, names in os.walk(folder):
+        folders[:] = sorted(
+            name
+            for name in folders
+            if name not in {".git", ".dart_tool", "build", "node_modules"}
+        )
+        found += [
+            f"{Path(place, name)}={file_digest(Path(place, name))}"
+            for name in sorted(names)
+            if name in {"pubspec.yaml", ".gitignore"}
+        ]
+    return found
+
+
+def literal(name: str) -> bool:
+    """A package folder whose name the tool cannot read as a pattern: letters, digits and `_-./`."""
+    return name.isascii() and all(char.isalnum() or char in "_-./" for char in name)
 
 
 def held_by(name: str, copies: frozenset[str]) -> bool:
@@ -866,20 +925,20 @@ def leave_out_copies(
     copies = judged_copies(root, group, groups, timeout)
     if not copies:
         return command
-    kept = [
-        name
-        for name in package_roots(directory, [], timeout)
-        if not held_by(name, copies)
-    ]
+    roots = package_roots(directory, [], timeout)
+    kept = [name for name in roots if not held_by(name, copies)]
     if not kept:
         return command
+    scoped = [
+        *command,
+        *(argument for name in kept for argument in ("--workspace", name)),
+    ]
+    if kept == roots and all(literal(name) for name in kept):
+        return scoped
     picked = package_roots(directory, kept, timeout)
     inside = [name for name in picked if name not in kept and held_by(name, copies)]
     if sorted(set(picked) - set(inside)) != sorted(kept):
         raise ValueError(
             f"{group['path']}: Dart Decimate does not select exactly the package folders {kept} and the packages of a proven copy, so the scan would drop code that no copy holds or scan more"
         )
-    return [
-        *command,
-        *(argument for name in kept for argument in ("--workspace", name)),
-    ]
+    return scoped

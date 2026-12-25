@@ -1,10 +1,12 @@
 """Split a pytest tests gate over CI shards; only a shard run or a full check loads this."""
 
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from decimal import Decimal
@@ -12,14 +14,32 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ci_jobs import CHECKOUT, IMPACT_BASE, LINUX_HEADER
-from coverage_sources import coverage_file, file_sections
+from coverage_sources import coverage_file
 from gate_config import Gate, GateConfig, Group
 from process_group import run_in_group
 from reports import junit_root
-from retry_forms import PYTEST_FILES
+from shard_discovery import (
+    discover_files,
+    discovered_files,
+    override_given,
+    pytest_addopts,
+    reporting_bases,
+    runner_arguments,
+)
 
+SHARD_TIMES_FILE = "hard-eng.shard-times.json"
+SLOW_PERCENTILE = 90
+DART_TEST_USAGE = re.compile(
+    r"\b(?:from\s+dart_coverage\b|import\s+dart_coverage\b"
+    r"|text_readers\.read\(\s*['\"]dart['\"]"
+    r"|compile_dart\b"
+    r"|flutter_project\b"
+    r"|pytest\.mark\.dart\b)"
+)
 COLLECTED_FILE = re.compile(r"^(\S.*): [0-9]+$", re.MULTILINE)
 KEPT = "coverage/shards"
+ASSIGNED: dict[tuple[str, str, str], tuple[Path, dict[str, str]]] = {}
+SECOND_RUNS: dict[tuple[str, str, str], list[str]] = {}
 PROVEN = "proven.txt"
 FALLOW_STEP = "      - name: Keep the Fallow report"
 RAN = "ran.txt"
@@ -33,7 +53,6 @@ MOVED_OPTIONS = {
     "--cov-config": f"Move those settings to {COVERAGE_FILE}",
     "--cov-precision": "Set precision in the settings file of coverage.py.",
 }
-OVERRIDE_OPTIONS = ("-o", "--override-ini")
 OVERRIDE_STEP = "Put those options in the tests command."
 MOVED_VARIABLES = {
     "PYTEST_ADDOPTS": "Remove the variable and put its options in the tests command.",
@@ -41,10 +60,23 @@ MOVED_VARIABLES = {
 }
 SHORT_CONFIG = re.compile(r"-c(?!-)")
 CHECK_LINE = re.compile(r'(\.hooks/hard-eng\.py check --base "\$BASE_SHA")')
+IMPACT_LINE = re.compile(
+    r'(\.hooks/hard-eng\.py[ \t]+impact[ \t]+--base[ \t]+"\$BASE_SHA"'
+    r"(?:[ \t]+--(?:only|skip)-language[ \t]+\w+)?)"
+    r"(?=[ \t]*(?:[>|&;\n]|$))"
+)
+SHARD_REST_FLAG = re.compile(r"--shard[ \t]+rest\b")
+SHARD_VAR_FLAG = re.compile(r'--shard[ \t]+"\$SHARD"')
 JOB_NAME = re.compile(r"(?m)^  ([\w-]+):\n")
 SHARD_LIST = re.compile(r"(?m)^(        shard: \[)[^\]]*\]$")
-UPLOAD = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1"
-DOWNLOAD = "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1"
+UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
+RECORD_STEP = "      - name: Restore the record of passed gates\n"
+SAVE_STEP = "      - name: Save the record of passed gates\n"
+SHARE_STEP = "      - name: Share the record of passed gates with the base branch\n"
+NATIVE_CACHE_STEP = "      - name: Cache native check tools\n"
+SEED_STEP = "      - name: Seed mise tool installs on the base branch\n"
+STEP_END = re.compile(r"^(?! {8})", re.MULTILINE)
+DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
 HEADER = "  hard-eng:\n    name: hard-eng\n"
 CHECKS_HEADER = "  checks:\n    name: hard-eng-checks\n"
 UPLOAD_STEP = f"""      - name: Keep the shard reports
@@ -94,15 +126,242 @@ UNSPLIT_NOTE = (
 )
 
 
-def split(sizes: dict[str, int], count: int) -> list[list[str]]:
-    """Largest file first, each to the lightest shard; a tie goes to the lowest shard."""
+def split_runs(
+    sizes: dict[str, int], count: int, again: frozenset[str] = frozenset()
+) -> tuple[list[list[str]], list[list[str]]]:
+    """The files of each shard, and the files that each shard runs a second time. The largest goes first, each to the lightest shard; a tie goes to the lowest. A second run never goes to the shard of its first run, so a file slower than its weight costs two shards one time each. A shard with no first run runs no tests: it takes the first run of one of its own second runs, else the smallest file of a shard with files to spare, and only when no shard has one it gives its second runs back."""
     parts: list[list[str]] = [[] for _ in range(count)]
+    seconds: list[list[str]] = [[] for _ in range(count)]
     loads = [0] * count
-    for path, size in sorted(sizes.items(), key=lambda item: (-item[1], item[0])):
-        lightest = loads.index(min(loads))
-        parts[lightest].append(path)
-        loads[lightest] += size
-    return [sorted(part) for part in parts]
+    home: dict[str, int] = {}
+    runs = [(-size, path, False) for path, size in sizes.items()]
+    runs += [(-sizes[path], path, True) for path in again]
+    for size, path, second in sorted(runs):
+        others = [n for n in range(count) if not second or n != home[path]]
+        lightest = min(others or [0], key=loads.__getitem__)
+        if not second:
+            home[path] = lightest
+        (seconds if second else parts)[lightest].append(path)
+        loads[lightest] -= size
+    for number in range(count):
+        if parts[number] or not seconds[number]:
+            continue
+        spare = [path for path in home if len(parts[home[path]]) > 1]
+        if not spare:
+            for path in seconds[number]:
+                seconds[home[path]].append(path)
+            seconds[number] = []
+            continue
+        given = min(spare, key=lambda path: (path not in seconds[number], sizes[path]))
+        if given in seconds[number]:
+            seconds[number].remove(given)
+            seconds[home[given]].append(given)
+        parts[home[given]].remove(given)
+        parts[number].append(given)
+        home[given] = number
+    return [sorted(part) for part in parts], [sorted(part) for part in seconds]
+
+
+def _load_shard_times(root: Path, group: Group, base: Path) -> dict[str, int]:
+    candidates = [root / group["path"] / SHARD_TIMES_FILE]
+    if base.resolve() != (root / group["path"]).resolve():
+        candidates.append(base / SHARD_TIMES_FILE)
+    path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if path is None:
+        return {}
+    raw: object = json.loads(path.read_text())
+    if not isinstance(raw, dict):
+        raise TypeError(
+            f"{SHARD_TIMES_FILE} must map test paths to millisecond integers"
+        )
+    return {
+        PurePosixPath(key).as_posix(): value
+        for key, value in raw.items()
+        if isinstance(key, str) and type(value) is int and value > 0
+    }
+
+
+def shard_weights(
+    root: Path, group: Group, base: Path, sizes: dict[str, int]
+) -> dict[str, int]:
+    """Use committed deterministic millisecond weights when present; a file with no time weighs the 90th percentile of them."""
+    return scaled_weights(_load_shard_times(root, group, base), sizes)
+
+
+def second_run_files(
+    root: Path,
+    group: Group,
+    gate: Gate,
+    command: list[str],
+    base: Path,
+    sizes: dict[str, int],
+) -> frozenset[str]:
+    """The files of the split that CI runs again: the ones `rerun_behind_utc` picks, when it can narrow the command."""
+    from project_files import keep
+    from zone_rerun import changed_test_files, narrowed_command
+
+    against = keep("references", ("freshness base",), lambda: (Path(), ""))[1]
+    if not against:
+        return frozenset()
+    directory = root / group["path"]
+    kind = gate.get("report", {}).get("type", "")
+    again = changed_test_files(root, group, against, directory, kind)
+    if (
+        not again
+        or narrowed_command(kind, command, again, directory, Path(os.devnull)) is None
+    ):
+        return frozenset()
+    start, folder = base.resolve(), directory.resolve()
+    return frozenset(
+        name for name in sizes if os.path.relpath(start / name, folder) in again
+    )
+
+
+def scaled_weights(times: dict[str, int], sizes: dict[str, int]) -> dict[str, int]:
+    if not times:
+        return sizes
+    known = {
+        name: times[PurePosixPath(name).as_posix()]
+        for name in sizes
+        if PurePosixPath(name).as_posix() in times
+    }
+    if not known:
+        return sizes
+    ordered = sorted(known.values())
+    slow = ordered[(SLOW_PERCENTILE * len(ordered) + 99) // 100 - 1]
+    return {name: known.get(name, slow) for name in sizes}
+
+
+def shard_times_command(root: Path, runs: list[Path]) -> int:
+    """Rewrite the committed weights from the mean time of each file over the given runs; a file in no run keeps its weight, else it has none and is named."""
+    from gate_config import parse_config
+    from shard_times import measured_seconds
+
+    config = parse_config(
+        (root / "hard-eng.gates.json").read_text(), require_impact_review=False
+    )
+    found = [
+        (group, gate)
+        for group in config["packages"]
+        for gate in group["checks"]
+        if "shards" in gate
+    ]
+    if not found:
+        raise ValueError(
+            'No gate in hard-eng.gates.json holds "shards", so there are no weights to write.'
+        )
+    group, gate = found[0]
+    base, sizes = discover_test_files(root, group, config["packages"])
+    previous = _load_shard_times(root, group, base)
+    taken = [measured_seconds(run, set(sizes), gate["report"]["tests"]) for run in runs]
+    times: dict[str, int] = {}
+    for name in sizes:
+        seen = [run[name] for run in taken if name in run]
+        if seen:
+            times[name] = max(1, round(1000 * sum(seen) / len(seen)))
+        elif name in previous:
+            times[name] = previous[name]
+    (root / group["path"] / SHARD_TIMES_FILE).write_text(
+        json.dumps(dict(sorted(times.items())), indent=2) + "\n"
+    )
+    fresh = sum(any(name in run for run in taken) for name in times)
+    print(
+        f"Wrote {len(times)} weights to {SHARD_TIMES_FILE}: "
+        f"{fresh} from the runs, {len(times) - fresh} kept, "
+        f"{len(set(previous) - set(times))} removed.",
+        flush=True,
+    )
+    if len(runs) == 1:
+        print(
+            "The times come from one run only, and runner speed differs a lot between "
+            "runs; give shard-times the folders of three or more CI runs.",
+            flush=True,
+        )
+    if missing := sorted(set(sizes) - set(times)):
+        print(
+            f"{len(missing)} test file(s) have no recorded time; "
+            "give shard-times a CI run that ran them:",
+            flush=True,
+        )
+        for name in missing:
+            print(f"  {name}", flush=True)
+    return 0
+
+
+def discover_test_files(
+    root: Path, group: Group, every: list[Group] | None = None
+) -> tuple[Path, dict[str, int]]:
+    """List pytest test files and byte sizes using only stdlib before pytest exists."""
+    base, sizes, _ = discover_files(root, group, every)
+    return base, sizes
+
+
+def _code_uses_dart(path: Path) -> bool:
+    text = path.read_text(errors="replace")
+    if not DART_TEST_USAGE.search(text):
+        return False
+    lines = io.StringIO(text).readlines()
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    out: list[str] = []
+    cursor = 0
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.FSTRING_MIDDLE) or (
+                tok.type == tokenize.STRING and tok.string not in {"'dart'", '"dart"'}
+            ):
+                start = offsets[tok.start[0] - 1] + tok.start[1]
+                end = offsets[tok.end[0] - 1] + tok.end[1]
+                out.append(text[cursor:start])
+                if tok.type == tokenize.STRING:
+                    out.append('""')
+                cursor = end
+    except (tokenize.TokenError, IndentationError):
+        return True
+    out.append(text[cursor:])
+    return bool(DART_TEST_USAGE.search("".join(out)))
+
+
+def shard_needs_dart(
+    root: Path,
+    group: Group,
+    gate: Gate,
+    every: list[Group] | None = None,
+    against: str = "",
+) -> bool:
+    """True when this shard's pytest files invoke Hard Eng's Dart helpers or mark `dart`; `against` is the base that the second run compares with."""
+    if (
+        gate.get("role") != "tests"
+        or "pytest" not in gate["command"]
+        or not (root / ".hooks/dart_declarations.pubspec.lock").is_file()
+    ):
+        return False
+    base, sizes, ambiguous = discover_files(root, group, every)
+    if not sizes:
+        return False
+    part = gate.get("part")
+    count = gate.get("shards")
+    if (
+        not ambiguous
+        and isinstance(part, str)
+        and part.isdecimal()
+        and isinstance(count, int)
+    ):
+        from project_files import KEPT, keeping
+
+        with keeping("references"):
+            if against:
+                KEPT["references"][("freshness base",)] = (root, against)
+            again = second_run_files(root, group, gate, gate["command"], base, sizes)
+        weights = shard_weights(root, group, base, sizes)
+        first, second = (
+            lists[int(part) - 1] for lists in split_runs(weights, count, again)
+        )
+        names = [*first, *second]
+    else:
+        names = sorted(sizes)
+    return any(_code_uses_dart(base / name) for name in names)
 
 
 def require_pytest(groups: list[Group]) -> None:
@@ -165,12 +424,17 @@ def shard_groups(groups: list[Group], shard: str) -> list[Group]:
     return pick(groups, keep)
 
 
+def leave_mark(root: Path, part: str, name: str, text: str) -> None:
+    """Write one file in the folder that the job of this part sends to the join."""
+    folder = root / KEPT / part
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+
+
 def mark_shard(root: Path, part: str, proven: bool) -> None:
     """Leave one file in the folder of a numbered shard, so that its upload is never empty."""
     if part.isdecimal():
-        folder = root / KEPT / part
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / (PROVEN if proven else RAN)).write_text("ok\n")
+        leave_mark(root, part, PROVEN if proven else RAN, "ok\n")
 
 
 def proven_shard(root: Path) -> bool:
@@ -187,10 +451,6 @@ def proven_shard(root: Path) -> bool:
 
 def shard_folder(root: Path, part: str, group: Group) -> Path:
     return root / KEPT / part / group["path"]
-
-
-def runner_arguments(command: list[str]) -> list[str]:
-    return command[len(command) - command[::-1].index("pytest") :]
 
 
 def named_path(directory: Path, arguments: list[str]) -> str | None:
@@ -218,18 +478,6 @@ def require_no_path(root: Path, group: Group, gate: Gate, command: list[str]) ->
                 "If it is the value of an option, write it as --option=value "
                 "(for example --cov=src)."
             )
-
-
-def override_given(arguments: list[str], index: int) -> tuple[str, str] | None:
-    """The option and the setting that a -o or --override-ini item gives, in each written form."""
-    argument = arguments[index]
-    if argument.startswith("--override-ini="):
-        return "--override-ini", argument.partition("=")[2]
-    if argument.startswith("-o") and not argument.startswith("--") and argument != "-o":
-        return "-o", argument[2:]
-    if argument in OVERRIDE_OPTIONS:
-        return argument, "".join(arguments[index + 1 : index + 2])
-    return None
 
 
 def moved_option(arguments: list[str]) -> tuple[str, str] | None:
@@ -285,59 +533,40 @@ def collected(
         "--verbosity=-2",
         *(["-n", "0"] if parallel else []),
     ]
+    directory = root / group["path"]
+    from project_files import SANDBOX_UV_TOOLS
+
+    environment = None
+    if listing[:1] == ["uvx"] or SANDBOX_UV_TOOLS in os.environ:
+        from tool_setup import command_uv_env
+
+        environment = command_uv_env(listing, directory=directory)
     result = run_in_group(
         listing,
-        cwd=root / group["path"],
+        cwd=directory,
+        env=environment,
         timeout=timeout,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
     names = COLLECTED_FILE.findall(result.stdout)
-    bases = [
-        base
-        for base in (root / group["path"], *(root / group["path"]).parents)
-        if all((base / name).is_file() for name in names)
-    ]
+    bases = reporting_bases(root / group["path"], names)
     if (
         result.returncode not in (0, 5)
         or not bases
         or (not names and not result.returncode)
     ):
+        note = ""
+        if environment and "UV_TOOL_DIR" in environment:
+            from sandbox_uv_cache import cache_failure_note
+
+            note = cache_failure_note(listing, directory, environment, result.stdout)
         raise ValueError(
             f"{group['path']}/{gate['name']}: pytest could not list the tests of this "
             "shard, so the shard did not start. Run the tests command with "
-            "--collect-only --verbosity=-2 to see the cause.\n" + result.stdout
+            "--collect-only --verbosity=-2 to see the cause.\n" + result.stdout + note
         )
     return bases[0], {name: (bases[0] / name).stat().st_size for name in names}
-
-
-def pytest_addopts(directory: Path) -> tuple[str, list[str]]:
-    """The settings file that pytest reads for a run in this folder, by pytest's own search, with its addopts arguments."""
-    import shlex
-
-    folder = directory.resolve()
-    for base in (folder, *folder.parents):
-        for name in PYTEST_FILES:
-            if not (base / name).is_file():
-                continue
-            section = file_sections(base / name)
-            if name == "pyproject.toml":
-                table = section("tool.pytest") or {}
-                legacy = table.get("ini_options")
-                native = {key: table[key] for key in table if key != "ini_options"}
-                found = native or (legacy if isinstance(legacy, dict) else None)
-            else:
-                found = section("tool:pytest" if name == "setup.cfg" else "pytest")
-            if found is None and not name.endswith(("pytest.toml", "pytest.ini")):
-                continue
-            value = (found or {}).get("addopts", [])
-            return (
-                os.path.relpath(base / name, folder),
-                [str(item) for item in value]
-                if isinstance(value, list)
-                else shlex.split(str(value)),
-            )
-    return "", []
 
 
 def option_value(arguments: list[str], option: str) -> str | None:
@@ -371,8 +600,22 @@ def part_command(
         merge_reports(root, group, gate, command)
         return [], coverage
     require_no_path(root, group, gate, command)
-    base, sizes = collected(root, group, gate, command, timeout)
-    names = split(sizes, gate["shards"])[int(gate["part"]) - 1]
+    base, sizes = discovered_files(root, group, command) or collected(
+        root, group, gate, command, timeout
+    )
+    repeated = second_run_files(root, group, gate, command, base, sizes)
+    weights = shard_weights(root, group, base, sizes)
+    parts, seconds = split_runs(weights, gate["shards"], repeated)
+    key = (str(root), group["path"], gate["name"])
+    here, folder = base.resolve(), (root / group["path"]).resolve()
+    SECOND_RUNS[key] = [
+        os.path.relpath(here / name, folder) for name in seconds[int(gate["part"]) - 1]
+    ]
+    ASSIGNED[key] = (
+        base,
+        {name: str(number) for number, part in enumerate(parts, 1) for name in part},
+    )
+    names = parts[int(gate["part"]) - 1]
     folder = shard_folder(root, gate["part"], group)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "shard-files.txt").write_text("".join(f"{name}\n" for name in names))
@@ -539,6 +782,7 @@ def merge_reports(root: Path, group: Group, gate: Gate, command: list[str]) -> N
     report, count = gate["report"], gate["shards"]
     tests: list[Path] = []
     coverage: list[dict[str, object]] = []
+    lists: list[list[str]] = []
     for number in range(1, count + 1):
         folder = shard_folder(root, str(number), group)
         listed = folder / "shard-files.txt"
@@ -551,10 +795,17 @@ def merge_reports(root: Path, group: Group, gate: Gate, command: list[str]) -> N
                 ".github/workflows/hard-eng.yml (setup writes it), then rerun all jobs of the workflow."
             )
         if not empty:
+            lists.append(listed.read_text().splitlines())
             tests.append(kept[0])
             coverage.append(json.loads(kept[1].read_text()))
     directory = root / group["path"]
     merge_junit(tests, directory / report["tests"])
+    names = [name for part in lists for name in part]
+    base = next(iter(reporting_bases(directory, names)), root)
+    if stored := _load_shard_times(root, group, base):
+        from shard_times import name_slow_files
+
+        name_slow_files(stored, lists, directory / report["tests"])
     merged = merge_coverage(coverage)
     (directory / report["coverage"]).write_text(json.dumps(merged))
     minimum, origin, precision = coverage_minimum(directory, command)
@@ -569,8 +820,35 @@ def merge_reports(root: Path, group: Group, gate: Gate, command: list[str]) -> N
         )
 
 
-def split_job(content: str, numbers: str) -> str | None:
-    """The one-job workflow as checks, one tests job per shard and the gate job; None when it is not the generated one-job form."""
+def without_record(text: str) -> str:
+    """A shard job runs no cached gate, so it neither restores nor saves the record of passed gates."""
+    for step in (RECORD_STEP, SAVE_STEP, SHARE_STEP):
+        if (start := text.find(step)) >= 0:
+            text = text[:start] + text[step_end(text, start + len(step)) :]
+    return text
+
+
+def step_end(text: str, start: int) -> int:
+    """Where the step whose lines begin at `start` ends: the first line with less indent, or the end of the text."""
+    found = STEP_END.search(text, start)
+    return found.start() if found else len(text)
+
+
+def proof_step(upload: str = UPLOAD) -> str:
+    """The step of the checks job that sends the proof of the judged rules."""
+    step = UPLOAD_STEP.replace("${{ matrix.shard }}", "rest")
+    return step.replace(UPLOAD, upload)
+
+
+def split_job(
+    content: str,
+    numbers: str,
+    upload: str = UPLOAD,
+    download: str = DOWNLOAD,
+    *,
+    proof: bool = True,
+) -> str | None:
+    """The one-job workflow as checks, one tests job per shard and the gate job, with these artifact pins in the steps written here; without `proof`, the form of an older release, whose checks job sends no proof; None when it is not the generated one-job form."""
     names = JOB_NAME.findall(content.partition("\njobs:\n")[2])
     start, checkout = content.find(HEADER), CHECKOUT.search(content)
     if (
@@ -583,7 +861,18 @@ def split_job(content: str, numbers: str) -> str | None:
         return None
     rest = content[start + len(HEADER) :].rstrip("\n") + "\n"
     checks = CHECK_LINE.sub(lambda match: match[1] + " --shard rest", rest)
-    tests = CHECK_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', rest)
+    checks = IMPACT_LINE.sub(lambda match: match[1] + " --shard rest", checks)
+    if proof:
+        ran, report, after = checks.partition(FALLOW_STEP)
+        checks = ran + proof_step(upload) + report + after
+    from ci_mise_cache import strip_shard_seed
+
+    tests = strip_shard_seed(
+        without_record(
+            CHECK_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', rest)
+        )
+    )
+    tests = IMPACT_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', tests)
     tests = tests.replace(
         "    env:\n", "    env:\n      SHARD: ${{ matrix.shard }}\n", 1
     )
@@ -594,9 +883,9 @@ def split_job(content: str, numbers: str) -> str | None:
         + "\n  tests:\n    name: hard-eng-tests ${{ matrix.shard }}\n"
         + f"    strategy:\n      fail-fast: false\n      matrix:\n        shard: [{numbers}]\n"
         + tests
-        + UPLOAD_STEP
+        + UPLOAD_STEP.replace(UPLOAD, upload)
         + "\n"
-        + GATE_JOB % checkout[0]
+        + GATE_JOB.replace(DOWNLOAD, download) % checkout[0]
     )
 
 
@@ -613,7 +902,8 @@ def add_fallow_report(template: str, content: str) -> str:
     if names != ["checks", "tests", "hard-eng"]:
         return content
     checks, _, rest = content.partition("\n  tests:\n")
-    if not checks.rstrip("\n").endswith("--shard rest"):
+    ran = (checks.rstrip("\n") + "\n").removesuffix(proof_step())
+    if not ran.rstrip("\n").endswith("--shard rest"):
         return content
     upload = "      - name: Keep the shard reports\n"
     return (
@@ -625,28 +915,52 @@ def add_fallow_report(template: str, content: str) -> str:
     )
 
 
+def _migrate_split_impact(content: str) -> str:
+    head, found, rest = content.partition("\n  checks:\n")
+    if not found or "\n  tests:\n" not in rest:
+        return content
+    checks, sep, tail = rest.partition("\n  tests:\n")
+    tests, gate_sep, gate_job = tail.partition("\n  hard-eng:\n")
+    if SHARD_REST_FLAG.search(checks):
+        checks = IMPACT_LINE.sub(r"\1 --shard rest", checks)
+    if SHARD_VAR_FLAG.search(tests):
+        tests = IMPACT_LINE.sub(r'\1 --shard "$SHARD"', tests)
+    return head + found + checks + sep + tests + gate_sep + gate_job
+
+
 def one_job(content: str) -> str:
     """The one-job workflow back from the generated split form; any other workflow is unchanged."""
-    shards = SHARD_LIST.search(content)
-    head, found, rest = content.partition(CHECKS_HEADER)
+    from action_pins import other_artifact_pins, without_step
+
+    normalized = without_step(_migrate_split_impact(content), proof_step(), UPLOAD)
+    shards = SHARD_LIST.search(normalized)
+    head, found, rest = normalized.partition(CHECKS_HEADER)
     if shards is None or not found:
         return content
     body = rest.partition("\n  tests:\n")[0].replace(" --shard rest", "")
     restored = head + HEADER + body
-    numbers = content[shards.end(1) : shards.end() - 1]
-    return restored if split_job(restored, numbers) == content else content
+    numbers = normalized[shards.end(1) : shards.end() - 1]
+    split = split_job(restored, numbers, proof=False)
+    if split and split != normalized:
+        pins = other_artifact_pins(split, normalized)
+        split = split_job(restored, numbers, **pins, proof=False)
+    return restored if split == normalized else content
+
+
+def shard_count(config: GateConfig) -> int:
+    """The most shards that any package gate asks for; 0 when none shards."""
+    counts = [
+        gate["shards"]
+        for group in config.get("packages", [])
+        for gate in group.get("checks", [])
+        if isinstance(gate.get("shards"), int)
+    ]
+    return max(counts, default=0)
 
 
 def split_test_shards(config: GateConfig, content: str) -> str:
     """The one-job workflow as checks, one tests job per shard and the required hard-eng job."""
-    count = max(
-        (
-            gate.get("shards", 0)
-            for group in config["packages"]
-            for gate in group["checks"]
-        ),
-        default=0,
-    )
+    count = shard_count(config)
     if not count:
         restored = one_job(content)
         if restored == content and CHECKS_HEADER in content:
@@ -656,9 +970,26 @@ def split_test_shards(config: GateConfig, content: str) -> str:
     numbers = ", ".join(str(number) for number in range(1, count + 1))
     names = JOB_NAME.findall(content.partition("\njobs:\n")[2])
     if names == ["checks", "tests", "hard-eng"]:
-        return SHARD_LIST.sub(lambda match: match[1] + numbers + "]", content)
+        updated = _migrate_split_impact(content)
+        return SHARD_LIST.sub(lambda match: match[1] + numbers + "]", updated)
     split = split_job(content, numbers)
     if split is None:
         print(SHARD_NOTE, file=sys.stderr)
         return content
     return split
+
+
+def shard_command(
+    root: Path,
+    group: Group,
+    gate: Gate,
+    command: list[str],
+    coverage: Path | None,
+    timeout: float,
+) -> tuple[list[str], Path | None]:
+    """A shard gate runs its own files and skips the coverage minimum; an unsplit sharded gate checks its settings."""
+    if gate.get("part"):
+        return part_command(root, group, gate, command, coverage, timeout)
+    require_default_settings(root, group, gate, command, variables=False)
+    require_no_path(root, group, gate, command)
+    return command, coverage

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shlex
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote
@@ -18,6 +20,7 @@ from shipping import (
     _graphql_pull,
     _json,
     _object,
+    _PullRequest,
     _text,
     newest_run,
 )
@@ -46,6 +49,10 @@ _RULE_QUERY = (
     "...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}}}}}"
 )
 _PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+_NO_KNOWN_CAUSE = (
+    "the block is not an outstanding required review, and GitHub reports no other "
+    "unmet requirement that this command reads"
+)
 _CODEOWNERS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 _BYPASSABLE_RULES = {
     "PULL_REQUEST",
@@ -89,7 +96,7 @@ class Noted:
         self, kind: object, error: BaseException | None, trace: object
     ) -> None:
         if isinstance(error, ShippingError) and self.note:
-            raise type(error)(f"{error}\n{self.note}") from error
+            error.args = (f"{error}\n{self.note}",)
 
 
 def _dict(value: JsonValue) -> dict[str, JsonValue]:
@@ -108,11 +115,11 @@ def _visible_rules(ref: dict[str, JsonValue]) -> tuple[set[str], bool, bool]:
 
 
 def branch_rule_note(
-    root: Path, policy: ShippingPolicy, identity: tuple[str, str, int]
+    root: Path, policy: ShippingPolicy, identity: tuple[str, str, int], base: str
 ) -> str | None:
-    """A line when the base branch may not require every shipping check; never a refusal."""
+    """A line when the rules of the PR's base branch cannot be read; a refusal when they are readable and do not require every shipping check."""
     owner, name, number = identity
-    checks, base = policy["checks"], policy["base"]
+    checks = policy["checks"]
     try:
         data, pull = _graphql_pull(root, owner, name, number, _RULE_QUERY)
         ref = _dict(pull.get("baseRef"))
@@ -130,22 +137,47 @@ def branch_rule_note(
     if not complete or not readable:
         return f"{unknown} (the base branch rules are unreadable or incomplete)."
     who = (
-        "A repository admin adds it"
-        if admin is True
-        else "Ask a repository admin to add it"
+        "A repository admin runs" if admin is True else "Ask a repository admin to run"
     )
+    raise ShippingError(
+        f"{base} does not require {missing}, so a PR can merge while that check is "
+        "missing or failed. This refusal is intended and has no waiver; fix the "
+        f"project's rules for {base}, never skip it. {who} this command, which "
+        f"requires {', '.join(checks)}, then runs this stage again: "
+        f"{_ruleset_command(owner, name, base, checks)}"
+    )
+
+
+def _ruleset_command(owner: str, name: str, base: str, checks: list[str]) -> str:
+    """The `gh api` command that adds a branch ruleset requiring the given checks."""
+    skipped: list[str] = []
+    ruleset = {
+        "name": f"Require checks on {base}",
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {
+            "ref_name": {"include": [f"refs/heads/{base}"], "exclude": skipped}
+        },
+        "rules": [
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "strict_required_status_checks_policy": False,
+                    "required_status_checks": [{"context": check} for check in checks],
+                },
+            }
+        ],
+    }
     return (
-        f"Warning: {base} does not require {missing}, so a PR can merge while that "
-        f"check is missing or failed. {who} at "
-        f"https://github.com/{owner}/{name}/settings/rules (branch ruleset for "
-        f"{base}, Require status checks to pass, add {missing})."
+        f"printf '%s' {shlex.quote(json.dumps(ruleset))} | "
+        f"gh api --method POST repos/{owner}/{name}/rulesets --input -"
     )
 
 
 def _other_merge_requirement(
-    pull: dict[str, JsonValue], rollup: dict[str, JsonValue]
+    pull: dict[str, JsonValue], rollup: dict[str, JsonValue], bypass: bool = True
 ) -> str | None:
-    """Why something besides the review may block; admin merge would bypass it too."""
+    """Why something besides the review may block; admin merge would bypass it too. A rule that needs the branch up to date counts only for a `bypass`: GitHub gives a branch that is behind its own state, not `blocked`."""
     if pull.get("isMergeQueueEnabled") is not False:
         return "the base branch may require a merge queue"
     base = pull.get("baseRef")
@@ -157,12 +189,13 @@ def _other_merge_requirement(
         value is not False
         for key, value in protection.items()
         if key != "requiredStatusCheckContexts"
+        and (bypass or key != "requiresStrictStatusChecks")
     ):
         return "branch protection has another merge requirement"
     other = {str(node.get("type")) for node in rules} - _BYPASSABLE_RULES
     if other:
         return "a ruleset has another merge requirement: " + ", ".join(sorted(other))
-    if any(
+    if bypass and any(
         rule.get("type") == "REQUIRED_STATUS_CHECKS"
         and not (
             isinstance(rule.get("parameters"), dict)
@@ -265,31 +298,123 @@ def _running_check(commit: dict[str, JsonValue], head_sha: str) -> str | None:
     return None
 
 
-def bypass_problem(
-    root: Path, owner: str, name: str, number: int, head_sha: str
-) -> str | None:
-    """Why a blocked PR is not blocked solely by a review only its author could give."""
-    data, pull = _graphql_pull(root, owner, name, number, _REVIEW_QUERY)
-    viewer = _text(_object(data.get("viewer"), "viewer"), "login", "viewer")
+def _head_commit(pull: dict[str, JsonValue]) -> dict[str, JsonValue]:
     nodes = _object(pull.get("commits"), "review commits").get("nodes")
-    commit = (
+    return (
         _object(_object(nodes[0], "review commit").get("commit"), "review commit")
         if isinstance(nodes, list) and len(nodes) == 1
         else {}
     )
-    if pull.get("viewerDidAuthor") is not True:
-        return "the viewer did not author the PR"
-    if (running := _running_check(commit, head_sha)) is not None:
+
+
+def head_checks_problem(
+    root: Path, owner: str, name: str, number: int, head_sha: str
+) -> str | None:
+    """Why the head's checks block a merge: each check the base requires, or every head check when it requires none, must pass in its newest run."""
+    _, pull = _graphql_pull(root, owner, name, number, _REVIEW_QUERY)
+    commit, base = _head_commit(pull), _dict(pull.get("baseRef"))
+    rules = _complete_nodes(base.get("rules"))
+    contexts = _complete_nodes(_dict(commit.get("statusCheckRollup")).get("contexts"))
+    if rules is None:
+        return "the base branch rules are unreadable"
+    if commit.get("oid") != head_sha or not contexts:
+        return "the head has no checks"
+    required = _required_checks(_dict(base.get("branchProtectionRule")), rules)
+    judged = [
+        node
+        for node in contexts
+        if not required or str(node.get("name") or node.get("context")) in required
+    ]
+    ran = {str(node.get("name") or node.get("context")) for node in judged}
+    if missing := ", ".join(sorted(required - ran)):
+        return f"a required check has not run: {missing}"
+    unpassed = _unpassed_check(judged)
+    return None if unpassed is None else f"a check has not passed: {unpassed}"
+
+
+def merge_bypass(
+    root: Path,
+    identity: tuple[str, str, int],
+    pull: _PullRequest,
+    policy: ShippingPolicy,
+) -> bool:
+    """False for a clean PR, True when only a review nobody but its author could give blocks it; any other state is refused."""
+    if pull.mergeable is True and pull.mergeable_state == "clean":
+        return False
+    shipping._checks(root, "/".join(identity[:2]), pull.head_sha, policy, True)
+    if pull.mergeable is not True or pull.mergeable_state != "blocked":
+        raise ShippingError(f"PR mergeability is not clean: {pull.mergeable_state}")
+    base = (pull.base_ref, pull.stack)
+    problem = bypass_problem(root, *identity, pull.head_sha, base)
+    if problem is not None:
+        raise ShippingError(f"PR mergeability is not clean: blocked: {problem}")
+    return True
+
+
+def bypass_problem(
+    root: Path,
+    owner: str,
+    name: str,
+    number: int,
+    head_sha: str,
+    base: tuple[JsonValue, JsonValue] = (None, None),
+) -> str | None:
+    """Why a blocked PR is not blocked solely by a review only its author could give; `base` holds the PR's base branch and its `stack` field."""
+    data, pull = _graphql_pull(root, owner, name, number, _REVIEW_QUERY)
+    viewer = _text(_object(data.get("viewer"), "viewer"), "login", "viewer")
+    running = _running_check(_head_commit(pull), head_sha)
+    outstanding = pull.get("reviewDecision") not in (None, "APPROVED")
+    foreign = pull.get("viewerDidAuthor") is not True
+    if running is not None and not (outstanding and foreign):
         return f"a head check still runs: {running}; wait for it, then run this stage again"
-    if pull.get("viewerCanMergeAsAdmin") is not True:
-        return "the author cannot bypass the review requirement"
-    if pull.get("reviewDecision") != "REVIEW_REQUIRED":
-        return "the block is not an outstanding required review"
-    refusal, rollup = _head_check_problem(commit, head_sha)
-    if refusal:
-        return refusal
-    if problem := _other_merge_requirement(pull, rollup):
+    problem = _unmet(root, (owner, name), pull, viewer, head_sha)
+    stacked = _dict(_dict(base[1]).get("base")).get("ref")
+    if problem is None or not isinstance(stacked, str) or stacked in ("", base[0]):
         return problem
+    unstack = (
+        "take it out of the stack with "
+        f"`gh api --method POST repos/{owner}/{name}/stacks/<stack number>/unstack`, "
+        "then run this stage again; if the PR is still not clean, push a new head commit"
+    )
+    if problem == _NO_KNOWN_CAUSE:
+        return (
+            f"the PR is in a stack with base {stacked}, not {base[0]}, and GitHub "
+            f"reports no other unmet requirement that this command reads: {unstack}"
+        )
+    return (
+        f"{problem}; the PR is also in a stack with base {stacked}, not {base[0]}: "
+        f"if the block comes from the rules of {stacked}, {unstack}"
+    )
+
+
+def _unmet(
+    root: Path,
+    repository: tuple[str, str],
+    pull: dict[str, JsonValue],
+    viewer: str,
+    head_sha: str,
+) -> str | None:
+    """The first requirement besides a review only the author could give that a blocked PR lacks; a review is named only while one is outstanding."""
+    decision = pull.get("reviewDecision")
+    outstanding = decision not in (None, "APPROVED")
+    if outstanding and pull.get("viewerDidAuthor") is not True:
+        return "the viewer did not author the PR"
+    if outstanding and pull.get("viewerCanMergeAsAdmin") is not True:
+        return "the author cannot bypass the review requirement"
+    if outstanding and decision != "REVIEW_REQUIRED":
+        return "the block is not an outstanding required review"
+    refusal, rollup = _head_check_problem(_head_commit(pull), head_sha)
+    if problem := refusal or _other_merge_requirement(pull, rollup, bypass=outstanding):
+        return problem
+    if not outstanding:
+        return _NO_KNOWN_CAUSE
+    return _other_reviewer(root, repository, pull, viewer)
+
+
+def _other_reviewer(
+    root: Path, repository: tuple[str, str], pull: dict[str, JsonValue], viewer: str
+) -> str | None:
+    owner, name = repository
     collaborators = _api_items(
         root,
         f"repos/{owner}/{name}/collaborators?per_page=100",
@@ -362,4 +487,5 @@ def author_only_review_block(root: Path, url: str, head_sha: str) -> str | None:
     )
     if threads is None or any(node.get("isResolved") is not True for node in threads):
         return "a review conversation is unresolved or uncounted"
-    return bypass_problem(root, owner, name, number, head_sha)
+    base = (_dict(pull.get("base")).get("ref"), pull.get("stack"))
+    return bypass_problem(root, owner, name, number, head_sha, base)

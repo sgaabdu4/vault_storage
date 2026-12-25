@@ -6,15 +6,18 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager, suppress
-from pathlib import Path
-from typing import IO, TYPE_CHECKING, NamedTuple
+import time
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, suppress
+from pathlib import Path, PurePosixPath
+from typing import IO, TYPE_CHECKING, NamedTuple, TextIO
 
-from project_files import clean_tree
+from project_files import KEPT, clean_tree, is_ci_env, runs_as_ci
 
 if TYPE_CHECKING:
+    from gate_config import Gate, Group, Report
     from shipping import ShippingPolicy
 
 BROKER = re.compile(
@@ -22,22 +25,98 @@ BROKER = re.compile(
 )
 COMPANION = "codex-companion.mjs"
 RUNNING: set[int] = set()
+TRACKING = threading.local()
 STOPPED = threading.Event()
 STOP_SIGNAL: list[int] = []
 STARTING = threading.Lock()
 MAIN_STARTING = threading.Event()
 DEFERRED_STOP = threading.Event()
 INSTALLS: dict[str, bool] = {}
+GIT_ENV_STRIP = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+    | {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+    | {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"}
+    | {"GIT_ICASE_PATHSPECS", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX"}
+    | {"GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE"}
+    | {"GIT_NO_REPLACE_OBJECTS"}
+)
 INSTALLED_FILE = "hard-eng-installed"
 PASSED_FILE = "hard-eng-passed"
 PASSED_SECONDS = 1800
 INSTALL_FOLDERS = (".venv", "node_modules", ".dart_tool")
 
 
+def drop_git_location() -> None:
+    """A caller's GIT_DIR (git bisect run, a hook in a linked worktree) would send a gate's or a test's git to the caller's repository."""
+    for name in GIT_ENV_STRIP:
+        os.environ.pop(name, None)
+
+
 class Process(NamedTuple):
     pid: int
     parent: int
     command: str
+
+
+def _text(output: str | bytes | None) -> str:
+    return (
+        output.decode(errors="replace") if isinstance(output, bytes) else output or ""
+    )
+
+
+def watched_output(
+    process: "subprocess.Popen[str]",
+    input: str | None,
+    timeout: float | None,
+    watch: Callable[[str, str], bool],
+    every: float,
+) -> tuple[str, str]:
+    """`communicate` that hands the output so far to `watch` every `every` seconds; a True answer kills the group and returns what was read."""
+    end = time.monotonic() + (timeout if timeout is not None else float("inf"))
+    while True:
+        try:
+            return process.communicate(
+                input, timeout=min(every, max(end - time.monotonic(), 0))
+            )
+        except subprocess.TimeoutExpired as expired:
+            if time.monotonic() >= end:
+                raise
+            input = None
+            if watch(_text(expired.stdout), _text(expired.stderr)):
+                from gate_times import kill_group
+
+                return kill_group(process)
+
+
+def plain_output(
+    process: "subprocess.Popen[str]",
+    input: str | None,
+    timeout: float | None,
+    gate: bool,
+) -> tuple[str, str]:
+    """`communicate`; a `gate` that a busy machine holds back goes on past `timeout`."""
+    try:
+        return process.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired as stopped:
+        if not gate or timeout is None:
+            raise
+        from gate_times import past_limit
+
+        # Python 3.12 gives the time that was left of the limit, not the limit.
+        stopped.timeout = timeout
+        return past_limit(process, stopped)
+
+
+GATE_RUN = "HARD_ENG_GATE_RUN"
+
+
+def marked(env: dict[str, str] | None, mark: str | None) -> dict[str, str] | None:
+    """The environment with the folder of one gate run in it; a check that runs inside a gate keeps the outer gate's mark beside its own."""
+    if mark is None:
+        return env
+    known = dict(os.environ) if env is None else env
+    outer = [known[GATE_RUN]] if GATE_RUN in known else []
+    return {**known, GATE_RUN: os.pathsep.join([*outer, mark])}
 
 
 def run_in_group(
@@ -47,10 +126,16 @@ def run_in_group(
     cwd: os.PathLike[str] | str | None = None,
     env: dict[str, str] | None = None,
     stdin: int | IO[str] | None = None,
+    input: str | None = None,
     stdout: int | IO[str] | None = None,
     stderr: int | IO[str] | None = None,
+    watch: Callable[[str, str], bool] | None = None,
+    every: float = 1.0,
+    errors: str | None = None,
+    gate: bool = False,
+    mark: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Like subprocess.run, but a timeout or interrupt kills the whole group first."""
+    """Like subprocess.run, but a timeout or interrupt kills the whole group first. `input` is written to the command on a pipe, in place of `stdin`. `watch` gets the output so far every `every` seconds and kills the group when it answers True. `gate` is for `plain_output`. `mark` is the folder that proves which processes a gate started."""
     process: subprocess.Popen[str] | None = None
     try:
         with STARTING:
@@ -64,28 +149,40 @@ def run_in_group(
                 process = subprocess.Popen(
                     command,
                     cwd=cwd,
-                    env=env,
-                    stdin=stdin,
+                    env=marked(env, mark),
+                    stdin=subprocess.PIPE if input is not None else stdin,
                     stdout=stdout,
                     stderr=stderr,
                     text=True,
+                    errors=errors,
                     start_new_session=True,
                 )
                 RUNNING.add(process.pid)
+                if (key := getattr(TRACKING, "key", None)) is not None:
+                    from gate_memory import SAMPLER
+
+                    SAMPLER.watch(process.pid, key)
             finally:
                 MAIN_STARTING.clear()
                 if DEFERRED_STOP.is_set():
                     raise SystemExit(128 + STOP_SIGNAL[0])
-        out, err = process.communicate(timeout=timeout)
+        if watch is not None:
+            out, err = watched_output(process, input, timeout, watch, every)
+        else:
+            out, err = plain_output(process, input, timeout, gate)
     except BaseException:
         if process is not None:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+            from gate_times import kill_group
+
+            kill_group(process)
         raise
     finally:
         if process is not None:
             RUNNING.discard(process.pid)
+            if getattr(TRACKING, "key", None) is not None:
+                from gate_memory import SAMPLER
+
+                SAMPLER.unwatch(process.pid)
     return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
@@ -114,54 +211,405 @@ def stop_groups() -> None:
                 os.killpg(group, signal.SIGKILL)
 
 
-def stopped_note(code: int) -> str:
-    """The text for a gate that the stop killed; a gate that exited by itself keeps its own result."""
-    if code >= 0 or not STOPPED.is_set():
+def stopped_note(code: int, cap: int | None = None) -> str:
+    """The text for a gate ended by a stop or signal; a normal exit returns empty."""
+    if code < 0 and STOPPED.is_set():
+        cause = f" by {signal.Signals(STOP_SIGNAL[0]).name}" if STOP_SIGNAL else ""
+        return f"\nThe check was stopped{cause}, so this gate was ended before it finished."
+    if code < 0:
+        sig = -code
+    elif 128 < code < 128 + signal.NSIG:
+        sig = code - 128
+    else:
         return ""
-    cause = f" by {signal.Signals(STOP_SIGNAL[0]).name}" if STOP_SIGNAL else ""
-    return f"\nThe check was stopped{cause}, so this gate was ended before it finished."
+    try:
+        label = f"{signal.Signals(sig).name} (signal {sig})"
+    except ValueError:
+        label = f"signal {sig}"
+    from gate_memory import memory_note
+
+    return f"\nThis gate was ended by {label} (exit {code}).{memory_note(cap)}"
 
 
-GENERATED_FILES_NOTE = (
-    "Generated Dart files are missing in this checkout. Run the code generation of "
-    "this package, then run the check again. Give the gate that runs it the role "
-    "`generated` in hard-eng.gates.json: a new checkout then runs it one time before "
-    "this gate.\n"
-)
+def judge_scanner_log(scanner: str | None, log: TextIO, code: int) -> None:
+    """A gate that the stop killed left no complete log to judge."""
+    from reports import validate_scanner_log
+
+    if not (code < 0 and STOPPED.is_set()):
+        validate_scanner_log(scanner, log)
 
 
-def generated_files_note(command: list[str], code: int, output: str) -> str:
-    """The step to take when a failed Dart analysis reports generated files that do not exist."""
-    analysis = command[:2] in (["dart", "analyze"], ["flutter", "analyze"])
+def _qualified_gate(group: "Group", gate: "Gate") -> str:
+    prefix = group.get("language") or ("shared" if _is_shared(group) else "workspace")
+    return f"{prefix}:{group['path']}/{gate['name']}"
+
+
+def gate_selector(
+    group: "Group", gate: "Gate", groups: "Sequence[Group] | None" = None
+) -> str:
+    """Return `<path>/<name>`, or `<language|workspace|shared>:<path>/<name>` when two groups share `<path>/<name>`."""
+    plain = f"{group['path']}/{gate['name']}"
+    if groups and (
+        sum(
+            1
+            for g in groups
+            for c in g["checks"]
+            if f"{g['path']}/{c['name']}" == plain
+        )
+        > 1
+    ):
+        return _qualified_gate(group, gate)
+    return plain
+
+
+def gate_status_line(
+    owner: "tuple[Group, Gate]",
+    outcome: tuple[int, bool],
+    timing: tuple[float, float],
+    run_info: tuple[bool, list[str], Path | None],
+) -> str:
+    """Format the PASS/FAIL summary line of one completed gate, including signal and parallel notes."""
+    group, gate = owner
+    code, unfixed = outcome
+    elapsed, timeout = timing
+    tests, command, report_path = run_info
+    failed = code != 0 and not unfixed
+    cap = vars(TRACKING).pop("cap", None)
+    stop = stopped_note(code, cap if tests else None)
+    from python_setup import parallel_hint
+
+    hint = stop or parallel_hint(code, tests, command, report_path)
     return (
-        GENERATED_FILES_NOTE
-        if code and analysis and "uri_has_not_been_generated" in output
+        f"{'FAIL' if failed else 'PASS'} {gate['name']} "
+        f"(exit {code}; elapsed {elapsed:.3f}s; limit {timeout:g}s per gate)"
+        f" @ {group['path']}{hint}"
+    )
+
+
+def remembered_output(
+    group: "Group",
+    gate: "Gate",
+    command: list[str],
+    result: subprocess.CompletedProcess[bytes] | None,
+    log: IO[str],
+    remember: Callable[["Group", "Gate", str], str],
+) -> str:
+    """The text of a gate log, ended on a line boundary so the next status starts its own line, with the step to take first when a Dart analysis lacks generated files."""
+    log.seek(0)
+    text = log.read()
+    if result and result.returncode == 127:
+        from tool_copies import missing_tool_note
+
+        text += missing_tool_note(text)
+    from generated_marks import generated_files_note
+
+    note = generated_files_note(command, result.returncode, text) if result else ""
+    text = note + remember(group, gate, text)
+    return text if text.endswith("\n") or not text else f"{text}\n"
+
+
+TEST_REPORTS = {"python-tests", "lcov-tests", "dart-tests", "xcode-tests"}
+
+
+def prepare_reports(
+    root: Path,
+    group: "Group",
+    report: "Report",
+    kind: str | None,
+    tests: bool,
+    scanner: str | None,
+    command: list[str],
+    production: Callable[[Path, "Group"], set[Path]],
+) -> tuple[Path, Path | None, Path, set[Path], list[str]]:
+    coverage_path = None
+    expected_sources: set[Path] = set()
+    supported = TEST_REPORTS if tests else {scanner}
+    names = ("tests", "coverage") if tests else ("path",)
+    if kind not in supported or any(
+        not isinstance(report.get(name), str) or not report[name] for name in names
+    ):
+        raise ValueError("Check must declare complete supported reports")
+    directory = (root / group["path"]).resolve()
+    paths = [(directory / report[name]).resolve() for name in names]
+    if len(set(paths)) != len(paths) or any(
+        not path.is_relative_to(directory) or path == directory for path in paths
+    ):
+        raise ValueError("Reports must be separate package files")
+    report_path = paths[0]
+    if tests:
+        from suite_filters import reject_test_filters
+
+        coverage_path = paths[1]
+        expected_sources = production(directory, group)
+        reject_test_filters(command, directory, group["language"])
+    elif scanner == "import-linter" and any(
+        argument.split("=", 1)[0] == "--contract" for argument in command
+    ):
+        raise ValueError("Import Linter must run all configured contracts")
+    if scanner in {"performance-junit", "performance-dart", "performance-xcode"}:
+        from performance_reports import prepare_performance_gate
+        from suite_filters import reject_test_filters
+
+        command = prepare_performance_gate(
+            scanner, command, directory, group.get("language"), reject_test_filters
+        )
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+    return report_path, coverage_path, directory, expected_sources, command
+
+
+def gate_error_line(
+    group: "Group",
+    gate: "Gate",
+    text: str,
+    elapsed: float,
+    timeout: float,
+    note: str | None,
+    code: int | None = None,
+) -> str:
+    """Format the FAIL summary line of a gate that raised an error or timed out, including any signal note."""
+    extra = f"\n{note}" if note else ""
+    sig = stopped_note(code) if code is not None else ""
+    return (
+        f"FAIL {gate['name']}: {text}; "
+        f"elapsed {elapsed:.3f}s; limit {timeout:g}s per gate @ {group['path']}"
+        f"{extra}{sig}"
+    )
+
+
+def select_gate(
+    groups: "list[Group]",
+    name: str | None,
+    shard: str | None = None,
+    all_groups: "list[Group] | None" = None,
+) -> "list[Group]":
+    """Filter groups to one named gate (`<name>`, `<path>/<name>`, or `<language>:<path>/<name>`) plus prerequisite installs, then apply any shard filter."""
+    selected = groups
+    if name:
+        from check_scope import pick_named_gate
+
+        selected = pick_named_gate(groups, name, all_groups)
+    if shard:
+        from shards import shard_groups
+
+        return shard_groups(selected, shard)
+    return selected
+
+
+def _is_shared(group: "Group") -> bool:
+    return (
+        group.get("language") is None
+        and group["path"] == "."
+        and "depends_on" not in group
+        and "sources" not in group
+    )
+
+
+NESTED_DART_ROLES = {"types", "dead-code-duplicates", "dead-code", "build", "generated"}
+
+
+def _package_prereq(
+    gate: "Gate",
+    group: "Group",
+    hit_group: "Group",
+    hit_gate: "Gate",
+    home: PurePosixPath,
+    deps: set[str],
+) -> bool:
+    if _is_shared(group):
+        return False
+    here, role = PurePosixPath(group["path"]), gate.get("role")
+    if here in home.parents:
+        return role == "lockfiles" or (
+            role == "generated"
+            and hit_gate.get("role") != "lockfiles"
+            and group["path"] in deps
+        )
+    return (
+        role == "lockfiles"
+        and hit_group.get("language") == "dart"
+        and group.get("language") == "dart"
+        and hit_gate.get("role") in NESTED_DART_ROLES
+        and here.is_relative_to(home)
+    )
+
+
+def _row_faults(
+    root: Path,
+    base: str | None,
+    groups: "list[Group]",
+    failed_gates: list[str],
+    run: tuple[str | None, float, str | None],
+) -> list[str]:
+    """The faults of the `Regression:` rows; a quick run whose records still prove each row loads none of the proof modules."""
+    shard, started, stage = run
+    if stage is not None:
+        from proof_packages import rows_hold
+
+        if rows_hold(root):
+            return []
+    from proof_owner import check_regressions
+
+    return check_regressions(root, base, groups, failed_gates, shard, started, stage)
+
+
+def finish_check(
+    lock: IO[str],
+    root: Path,
+    base: str | None,
+    state: tuple[tuple[str, str, float] | None, frozenset[str], float, bool],
+    outcome: tuple[bool, str | None, list[str], list[str], list[str]],
+    scope: tuple[bool, bool, str | None, str | None, "list[Group]"],
+) -> bool:
+    """Finish post-gate bookkeeping, emit CI repro details and stage status, and write any pass record."""
+    import change_size
+    import plans
+
+    start, installed, started, verify_plan = state
+    failed, plan_stage, failed_gates, late, rules = outcome
+    quick, static, shard, gate, groups = scope
+    save_installed(lock, installed, root, allow_new=not gate)
+    skipped, red = list[str](), list[str]()
+    stage = plan_stage or "" if quick else None
+    if verify_plan:
+        skipped = change_size.plan_skips(root, base, groups, int(started), bool(late))
+        rows = ("regression rows", str(root)) in KEPT.get("references", {}) or not quick
+        if rows and not (static or gate or os.environ.get("HARD_ENG_PUSH_REF")):
+            red = _row_faults(root, base, groups, failed_gates, (shard, started, stage))
+    others = (late, rules, red, skipped, not quick and ci_duties(root, base))
+    failed |= any(others[2:])
+    if failed:
+        ci_repro_note(root, base, shard, failed_gates, [*late, *rules])
+    ran = sum(len(group["checks"]) for group in groups)
+    plans.report_stage(failed, plan_stage, failed_gates, quick, static, ran, others)
+    record_pass(lock, root, start, failed, groups)
+    return failed
+
+
+CHECK_CMD = "python3 .hooks/hard-eng.py check"
+MERGE_TAIL = "  # requires downloaded shard artifacts under coverage/shards/"
+
+
+def _shard_tail(shard: object, base_arg: str, default: str) -> str:
+    if shard == "merge":
+        return f" --shard merge{base_arg}{MERGE_TAIL}"
+    if isinstance(shard, str) and shard.isdecimal():
+        return f" --shard {shard}{base_arg}"
+    return f"{base_arg}{default}"
+
+
+def emit_rerun(
+    output_lock: AbstractContextManager[object],
+    group: "Group",
+    gate: "Gate",
+    groups: "Sequence[Group] | None" = None,
+    note: str | None = None,
+    *,
+    static: bool = False,
+) -> None:
+    line = rerun_note(group, gate, groups=groups, static=static).lstrip("\n")
+    with output_lock:
+        if line:
+            print(line, flush=True)
+        if note:
+            print(note, flush=True)
+
+
+def rerun_note(
+    group: "Group",
+    gate: "Gate",
+    base: str = "",
+    groups: "Sequence[Group] | None" = None,
+    *,
+    static: bool = False,
+) -> str:
+    """The exact rerun command for a failed gate, preserving gate/shard scope and quoting arguments; a coverage reader, which `--gate` refuses in a run that reads coverage, reruns in the run as it was given, and a hosted run leaves that command to its CI repro line."""
+    import shlex
+
+    from gate_schedule import reads_coverage
+
+    ref = KEPT.get("references", {}).get(("freshness base",))
+    resolved = base or (
+        ref[1]
+        if isinstance(ref, tuple) and len(ref) == 2 and isinstance(ref[1], str)
         else ""
     )
+    suffix = f" --base {shlex.quote(resolved)}" if resolved else ""
+    if reads_coverage(gate) and not static:
+        return "" if is_ci_env() else f"\nRerun: {replay(given(suffix))}"
+    target = shlex.quote(gate_selector(group, gate, groups))
+    part = gate.get("part")
+    mode = " --static" if static and not part else ""
+    return f"\nRerun: {CHECK_CMD}{mode} --gate {target}{_shard_tail(part, suffix, '')}"
 
 
-def parallel_hint(
-    code: int, tests: bool, command: list[str], report: Path | None = None
-) -> str:
-    """The advice for a failed parallel test run; none when its report holds no failed test."""
-    if code in {0, 5} or not tests or "-n auto" not in " ".join(command):
-        return ""
-    if report is not None:
-        from reports import junit_root
+def ci_repro_note(
+    root: Path,
+    base: str | None,
+    shard: str | None,
+    failed_gates: Sequence[str],
+    refused: Sequence[str],
+) -> None:
+    """In CI, print one line with the resolved base SHA, rule set, and exact local repro command on failure."""
+    if not is_ci_env():
+        return
+    if not (ref := base):
+        from plans import default_branch_point
 
-        with suppress(OSError, SyntaxError):
-            tree = junit_root(report)
-            if not (tree.findall(".//failure") or tree.findall(".//error")):
-                return ""
-    return (
-        "\nThese tests ran in parallel (-n auto). If they pass serially, isolate "
-        "the state they share, or set -n 0 in this gate's command."
+        ref = default_branch_point(root)
+    resolved = ref or "none"
+    if ref:
+        cmd = ["git", "rev-parse", "--verify", "-q", ref + "^{commit}"]
+        done = subprocess.run(
+            cmd, cwd=root, capture_output=True, text=True, check=False
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            resolved = done.stdout.strip()
+    base_arg = f" --base {resolved}" if resolved != "none" else ""
+    keys = sorted(
+        {
+            t
+            for s in refused
+            for w in s.split()
+            if (t := w.strip("()[]{}.,:;"))[:3] == "HE-" and len(t) > 3
+        }
+    ) + sorted(set(failed_gates))
+    rules = f"full ({', '.join(keys)})" if keys else "full"
+    asked = [
+        *(["--shard", shard] if shard else []),
+        *(["--base", base] if base else []),
+    ]
+    words = given(" ".join(asked))
+    pairs = zip(words, ["", *words], strict=False)
+    kept = [word for word, last in pairs if "--base" not in (word.split("=")[0], last)]
+    local = replay([*kept, *base_arg.split()] if len(kept) < len(words) else kept)
+    tail = MERGE_TAIL if shard == "merge" else ""
+    print(
+        f"Hard Eng CI repro: base={resolved}; rules={rules}; local: {local}{tail}",
+        flush=True,
     )
+
+
+def given(fallback: str) -> list[str]:
+    """The options this check process was given after `check`; `fallback` for a check started in the same process, which has no such words."""
+    import shlex
+
+    return sys.argv[2:] if sys.argv[1:2] == ["check"] else shlex.split(fallback)
+
+
+def replay(words: list[str], ci_owned: bool = False) -> str:
+    """The `check` command with these options, and `--full` where a developer machine would leave the run to CI: after a hosted run, or in a project that leaves it there, unless an option already stops that."""
+    import shlex
+
+    kept = {word.split("=")[0] for word in words} & REPLAY_KEEPS
+    full = ["--full"] if (ci_owned or runs_as_ci()) and not kept else []
+    return " ".join([CHECK_CMD, *map(shlex.quote, [*words, *full])])
 
 
 def process_table() -> list[Process]:
     output = subprocess.run(
-        ["ps", "-Ao", "pid=,ppid=,command="],
+        ["ps", "-Awwo", "pid=,ppid=,command="],
         check=True,
         capture_output=True,
         text=True,
@@ -240,12 +688,17 @@ def note_install(key: str, role: object, failed: bool) -> None:
         INSTALLS[key] = INSTALLS.get(key, True) and not failed
 
 
-def save_installed(lock: IO[str], before: frozenset[str], root: Path) -> None:
+def save_installed(
+    lock: IO[str], before: frozenset[str], root: Path, *, allow_new: bool = True
+) -> None:
     passed = {key for key, ok in INSTALLS.items() if ok}
-    after = (before | passed) - (INSTALLS.keys() - passed)
-    if after != before:
+    failed = {key for key, ok in INSTALLS.items() if not ok}
+    after = (before | (passed if allow_new else set())) - failed
+    path = Path(lock.name).with_name(INSTALLED_FILE)
+    dirty = bool(failed or (not allow_new and passed - before))
+    if after != before or (dirty and path.exists()):
         with suppress(OSError):
-            Path(lock.name).with_name(INSTALLED_FILE).write_text(
+            path.write_text(
                 json.dumps({key: lock_stamp(root, key) for key in sorted(after)})
             )
 
@@ -254,8 +707,6 @@ def clean_start(
     lock: IO[str], root: Path, base: str | None, plan_stage: str | None, partial: bool
 ) -> tuple[str, str, float] | None:
     """Remove the old pass record; give the start of a full check that may write a new one; a partial check or one in CI does no record work."""
-    import time
-
     if partial or os.environ.get("CI") or plan_stage not in (None, "Complete"):
         return None
     if base is None:
@@ -281,24 +732,42 @@ def clean_start(
 
 
 def record_pass(
-    lock: IO[str], root: Path, start: tuple[str, str, float] | None, failed: bool
+    lock: IO[str],
+    root: Path,
+    start: tuple[str, str, float] | None,
+    failed: bool,
+    groups: "list[Group]",
 ) -> None:
-    """A full check that passed on a clean tree and left it clean is a pass of its commit and base."""
-    if start is None or failed or clean_tree(root) != (start[0], True):
+    """A full check that passed on a clean tree and left it clean is a pass of its commit, base and gates."""
+    if (
+        start is None
+        or failed
+        or not any(group["checks"] for group in groups)
+        or clean_tree(root) != (start[0], True)
+    ):
         return
     record = Path(lock.name).with_name(PASSED_FILE)
     with suppress(OSError):
         temporary = record.with_name(f"{PASSED_FILE}.tmp")
         temporary.write_text(
-            json.dumps({"head": start[0], "base": start[1], "time": start[2]})
+            json.dumps(
+                {
+                    "head": start[0],
+                    "base": start[1],
+                    "time": start[2],
+                    "gates": [
+                        [group["path"], gate["name"]]
+                        for group in groups
+                        for gate in group["checks"]
+                    ],
+                }
+            )
         )
         temporary.replace(record)
 
 
 def fresh_pass(record: Path) -> tuple[str, str, int] | None:
     """Commit, base and age in minutes of the full pass that this record holds while it is fresh; any doubt is None."""
-    import time
-
     try:
         saved = json.loads(record.read_text())
         age = time.time() - saved["time"]
@@ -320,19 +789,43 @@ def passed_note(minutes: int, earlier: bool = False) -> str:
     return f"Hard Eng: the full check passed on this exact {where} {minutes} min ago; not repeating it."
 
 
-def passed_minutes(root: Path, revision: str, base: str) -> int | None:
-    """Minutes since a full check passed on this commit and base; any doubt is None."""
+def base_follows(root: Path, older: str, base: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", "--end-of-options", older, base],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def passed_minutes(root: Path, revision: str, base: str) -> tuple[int, bool] | None:
+    """Minutes since a full check passed on this commit, and whether its base is an earlier one than this base; any doubt is None."""
     try:
         found = fresh_pass(state_path(root, PASSED_FILE))
+        if found is None or found[0] != revision:
+            return None
+        if found[1] == base:
+            return found[2], False
+        return (found[2], True) if base_follows(root, found[1], base) else None
     except (OSError, subprocess.SubprocessError):
         return None
-    return found[2] if found and found[:2] == (revision, base) else None
 
 
-def lock_and_pass(root: Path) -> tuple[bool, tuple[str, str, int] | None]:
-    """Whether another check holds this checkout's lock, and the fresh full pass of the record beside it."""
+def lock_and_pass(root: Path) -> tuple[bool, tuple[str, str, int] | None, str]:
+    """Whether another check holds this checkout's lock, the fresh full pass of the record beside it, and the lock's path; each check opens the lock, which marks its change time."""
     with check_lock_file(root) as (lock, held):
-        return held, fresh_pass(Path(lock.name).with_name(PASSED_FILE))
+        return held, fresh_pass(Path(lock.name).with_name(PASSED_FILE)), lock.name
+
+
+def lock_time(lock: object) -> int | None:
+    """The check lock's change time; a check run since a kept Stop failure moves it."""
+    try:
+        return os.stat(lock).st_mtime_ns if isinstance(lock, str) else None
+    except OSError:
+        return None
 
 
 def covering_minutes(
@@ -342,15 +835,8 @@ def covering_minutes(
     if passed is None or passed[0] != tip:
         return None
     earlier = passed[1] != base
-    if earlier:
-        older = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", "--end-of-options", passed[1], base],
-            cwd=root,
-            check=False,
-            capture_output=True,
-        )
-        if older.returncode != 0:
-            return None
+    if earlier and not base_follows(root, passed[1], base):
+        return None
     return (passed[2], earlier) if clean_tree(root) == (tip, True) else None
 
 
@@ -421,6 +907,29 @@ def ci_owns_checks(root: Path, base: str | None) -> bool:
     return held is not None and held["pre_push_checks"] == "ci"
 
 
-def ci_edits(root: Path, base: str | None) -> bool:
-    """CI has no other guard against a gate that edits files, so a project that leaves the push check to CI gets this one."""
+REPLAY_KEEPS = frozenset({"--quick", "--static", "--full", "--shard", "--gate"})
+
+
+def leaves_full_check_to_ci(
+    root: Path,
+    quick: bool,
+    full: bool,
+    shard: str | None,
+    gate: str | None = None,
+) -> bool:
+    """True for a local whole check when the remote base tip says CI runs the full check; the lookup runs last."""
+    if quick or full or shard or gate or runs_as_ci():
+        return False
+    from ship_actions import base_leaves_checks_to_ci
+    from shipping import ShippingError, load_policy
+
+    try:
+        policy = load_policy(root, required=False)
+    except ShippingError:
+        return False
+    return policy is not None and base_leaves_checks_to_ci(root, policy)
+
+
+def ci_duties(root: Path, base: str | None) -> bool:
+    """True when a project that leaves the push check to CI has a gate that edited files: CI has no other guard against it."""
     return ci_owns_checks(root, base) and report_gate_edits(root)

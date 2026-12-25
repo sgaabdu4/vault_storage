@@ -52,9 +52,9 @@ class FileBlocks(TypedDict):
 
 
 def tool_folder() -> Path:
-    from tool_setup import shared_tool_folder
+    from tool_setup import persistent_tool_folder
 
-    return shared_tool_folder()
+    return persistent_tool_folder()
 
 
 def install_js(staging: Path) -> None:
@@ -81,7 +81,7 @@ def install_js(staging: Path) -> None:
 
 
 def compile_dart(staging: Path) -> None:
-    from dart_coverage import run_dart
+    from dart_coverage import get_packages, run_dart
 
     if shutil.which("dart") is None:
         raise ValueError(NEEDS_DART)
@@ -90,12 +90,8 @@ def compile_dart(staging: Path) -> None:
         target = "pubspec." + suffix
         (staging / target).write_bytes((HOOKS / name).read_bytes())
     (staging / "reader.dart").write_text(DART_READER)
-    resolve = ["pub", "get", "--enforce-lockfile"]
     try:
-        try:
-            run_dart([*resolve, "--offline"], staging, LIMIT)
-        except ValueError:
-            run_dart(resolve, staging, LIMIT)
+        get_packages(staging, LIMIT)
         run_dart(["compile", "exe", "reader.dart", "-o", "reader.exe"], staging, 600)
     except ValueError as error:
         raise ValueError(READ_FAILED.format(kind="Dart", error=error)) from error

@@ -2,9 +2,10 @@
 
 import re
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from command_words import assigns_variables
+from project_files import name_path
 
 CLIPPY_FILES = {"clippy.toml", ".clippy.toml"}
 CLIPPY_DEFAULTS = {
@@ -172,13 +173,13 @@ def rust_file_hits(name: str, text: str) -> list[str]:
     """The Rust switch-offs of one file: flags it assigns, a Cargo config and Clippy limits."""
     if name.endswith((".cargo/config", ".cargo/config.toml")):
         return cargo_config_hits(name, text)
-    if PurePosixPath(name).name == "config.toml":
+    if name_path(name).name == "config.toml":
         try:
             config = tomllib.loads(text)
         except tomllib.TOMLDecodeError:
             return []
         return alias_hits(name, text.splitlines(), config)
     found = flag_hits(name, text) if assigns_variables(name) else []
-    if PurePosixPath(name).name in CLIPPY_FILES:
+    if name_path(name).name in CLIPPY_FILES:
         found += clippy_hits(name, text)
     return found

@@ -1,10 +1,29 @@
 """Every setting `fallow config` prints has a class; a setting without one is refused."""
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 from fallow_report import HEALTH_LIMITS
 
 GLOB_CHARACTERS = "*?[{"
+DUPLICATION = {
+    "enabled": "equal",
+    "mode": "equal",
+    "near": "free",
+    "minTokens": "limit",
+    "minLines": "limit",
+    "minOccurrences": "limit",
+    "ignore": "patterns",
+    "ignoredClones": "equal",
+    "ignoreDefaults": "equal",
+    "skipLocal": "equal",
+    "ignoreSymlinks": "equal",
+    "crossLanguage": "free",
+    "ignoreImports": "equal",
+    "normalization": "equal",
+    "minCorpusSizeForShingleFilter": "free",
+    "minCorpusSizeForTokenCache": "free",
+}
 FALLOW_KEYS = {
     "entry": "named",
     "dynamicallyLoaded": "named",
@@ -18,24 +37,16 @@ FALLOW_KEYS = {
     "ignoreDependencyOverrides": "equal",
     "rulePacks": "free",
     "ignoreExportsUsedInFile": "equal",
+    "keepExportTags": "equal",
     "usedClassMembers": "equal",
-    "duplicates.enabled": "equal",
-    "duplicates.mode": "equal",
-    "duplicates.near": "free",
-    "duplicates.minTokens": "limit",
-    "duplicates.minLines": "limit",
-    "duplicates.minOccurrences": "limit",
+    # Fallow 4 prints the duplicates group as duplication, without threshold and tests.
+    **{
+        f"{group}.{key}": kind
+        for group in ("duplicates", "duplication")
+        for key, kind in DUPLICATION.items()
+    },
     "duplicates.threshold": "limit",
-    "duplicates.ignore": "patterns",
-    "duplicates.ignoredClones": "equal",
-    "duplicates.ignoreDefaults": "equal",
-    "duplicates.skipLocal": "equal",
-    "duplicates.ignoreSymlinks": "equal",
-    "duplicates.crossLanguage": "free",
-    "duplicates.ignoreImports": "equal",
-    "duplicates.normalization": "equal",
-    "duplicates.minCorpusSizeForShingleFilter": "free",
-    "duplicates.minCorpusSizeForTokenCache": "free",
+    "duplicates.tests": "equal",
     "similarCode.threshold": "limit",
     "similarCode.minLines": "limit",
     "similarCode.ignore": "patterns",
@@ -47,6 +58,8 @@ FALLOW_KEYS = {
     "health.coverage": "proved",
     "health.coverageRoot": "free",
     "health.ignore": "patterns",
+    "health.shallowDirectories.ignore": "equal",
+    "health.shallowDirectories.minInterface": "equal",
     "health.suggestInlineSuppression": "equal",
     "health.inlineThresholdOverrides": "free",
     "health.thresholdOverrides": "limits",
@@ -181,14 +194,13 @@ def unproved(text: str) -> bool:
     return False
 
 
-def judge_key(
-    name: str,
-    value: object,
-    default: object,
-    drop: Callable[[list[str]], list[str]],
-    covered: Callable[[str], str],
-    used: Callable[[str], bool] = unproved,
-) -> list[str]:
+class Proofs(NamedTuple):
+    drop: Callable[[list[str]], list[str]]
+    covered: Callable[[str], str]
+    used: Callable[[str], bool]
+
+
+def judge_key(name: str, value: object, default: object, proofs: Proofs) -> list[str]:
     kind = FALLOW_KEYS.get(name)
     if kind is None and not any(name.startswith(item) for item in FALLOW_PREFIXES):
         if value == default:
@@ -204,7 +216,7 @@ def judge_key(
         return override_limit_hits(value)
     if kind == "named":
         return [
-            named_hit(name, text, covered)
+            named_hit(name, text, proofs.covered)
             for text in strings(value)
             if any(mark in text for mark in GLOB_CHARACTERS)
         ]
@@ -212,10 +224,10 @@ def judge_key(
         return [
             f"{name} lists {text!r}: Fallow cannot see where a package is used outside a JavaScript import, so the entry passes only when the name appears in a tracked {NATIVE_PROOF}; none does"
             for text in strings(value)
-            if not used(text)
+            if not proofs.used(text)
         ]
     if kind == "patterns":
-        return [f"{name}: {hit}" for hit in drop(strings(value))]
+        return [f"{name}: {hit}" for hit in proofs.drop(strings(value))]
     return []
 
 
@@ -229,7 +241,8 @@ def judge(
     """What the printed Fallow config does wrong, key by key, compared with Fallow's own defaults."""
     base = flatten(defaults)
     hits = rule_hits(config, defaults)
+    proofs = Proofs(drop, covered, used)
     for name, value in flatten(config).items():
         if name not in {"rules", "overrides"}:
-            hits += judge_key(name, value, base.get(name), drop, covered, used)
+            hits += judge_key(name, value, base.get(name), proofs)
     return hits

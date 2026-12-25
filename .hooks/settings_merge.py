@@ -1,4 +1,4 @@
-"""Merge installed settings into a project's settings file."""
+"""Merge installed settings into a project's settings file, and say when the end of a turn is held."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from gate_config import JsonObject
 
 
+HELD = "planning_notice"
+HELD_BEFORE = "planning_notice_before"
 AGY_POLL_COMMAND = (
     'python3 "$(git rev-parse --show-toplevel)/.hooks/polling.py" 2>/dev/null || true'
 )
@@ -116,9 +120,11 @@ def paused_turn(payload: JsonObject) -> JsonObject | None:
         or payload.get("terminationReason") == "USER_CANCELED"
     ):
         return {}
+    count = payload.get("executionNum")
     if (
         payload.get("stop_hook_active") is True
         or payload.get("continuationActive") is True
+        or (type(count) is int and count > 0)
     ):
         return {
             "systemMessage": "Report blockers honestly; don't claim a pass; no stop-hook loop."
@@ -136,6 +142,59 @@ def paused_turn(payload: JsonObject) -> JsonObject | None:
             "systemMessage": "Hard Eng: background agents still editing; checks run after they finish. Don't claim done."
         }
     return None
+
+
+def compared_with(root: Path, base: str, point: str, untracked: list[str]) -> str:
+    """The base for the check of a Stop; `point` is empty while the branch holds the session's base."""
+    if not point:
+        return base
+    from session_branch import check_base
+
+    return check_base(root, base, point, untracked)
+
+
+def planning_hold(
+    state: Path | None,
+    notice: str,
+    seen: tuple[str, dict[str, str]],
+    plans_only: bool,
+    second: bool = False,
+) -> JsonObject:
+    """Hold the turn for an unfinished plan. A session that changed plans alone is held once for each notice on each base and state of its files: the same again is no new fact, so it is shown and holds no second turn. Changed code holds every turn, since no check has run on it, and so does a session with no record. The first look of a turn can find no unfinished plan where the second look finds one, so the `second` one also reads what the first one just put aside."""
+    import hashlib
+
+    told = hashlib.sha256(
+        json.dumps([notice, seen[0], sorted(seen[1].items())]).encode()
+    ).hexdigest()
+    saved = json.loads(state.read_text()) if state and state.exists() else None
+    known = (HELD, HELD_BEFORE) if second else (HELD,)
+    again = isinstance(saved, dict) and told in [saved.get(key) for key in known]
+    if state is not None and isinstance(saved, dict) and saved.get(HELD) != told:
+        saved.pop(HELD_BEFORE, None)
+        state.write_text(json.dumps({**saved, HELD: told}))
+    if plans_only and again:
+        return {
+            "systemMessage": notice
+            + ". Said before, and nothing changed since; the plan is still not ready."
+        }
+    return {
+        "decision": "block",
+        "systemMessage": notice,
+        "reason": notice
+        + ". Only authorized planning/verification; ask real blockers. No authority to implement, expand scope or edit read-only work → report + stop.",
+    }
+
+
+def planning_clear(state: Path | None) -> None:
+    """A plan that is no longer unfinished ends the memory of its notice, so the same notice later holds a turn again. It stays aside for the second look of the same turn; the next clearing drops it."""
+    saved = json.loads(state.read_text()) if state and state.exists() else None
+    if state is None or not isinstance(saved, dict):
+        return
+    held, before = saved.pop(HELD, None), saved.pop(HELD_BEFORE, None)
+    if held is not None:
+        saved[HELD_BEFORE] = held
+    if held is not None or before is not None:
+        state.write_text(json.dumps(saved))
 
 
 def merge(

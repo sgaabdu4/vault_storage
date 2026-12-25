@@ -12,6 +12,22 @@ Key = tuple[str, str, str]
 HELD: dict[Key, tuple[tempfile.TemporaryDirectory[str], Trees]] = {}
 FAILED: dict[Key, Exception] = {}
 TOLD: set[str] = set()
+VERIFIED: set[str] = set()
+VERIFIED_ENV = "HARD_ENG_VERIFIED_REVISIONS"
+
+
+def release_scaffold(revision: str, previous: str) -> tuple[set[str], Path, Path]:
+    from update import INSTALLED_FILES, scaffold_files, shared_sources
+
+    source, old = shared_sources(revision, previous)
+    allowed = scaffold_files(source) | scaffold_files(old) | INSTALLED_FILES
+    allowed |= {
+        ".claude/skills/" + path.name
+        for tree in (source, old)
+        for path in (tree / ".agents/skills").iterdir()
+        if path.is_dir()
+    }
+    return allowed, source, old
 
 
 def pristine(tree: Path, revision: str) -> bool:
@@ -46,8 +62,31 @@ def forget(key: Key) -> None:
 def forget_all() -> None:
     FAILED.clear()
     TOLD.clear()
+    VERIFIED.clear()
     for key in list(HELD):
         forget(key)
+
+
+def verified(revision: str, ask: Callable[[str], bool]) -> bool:
+    """Whether upstream CI passed this revision: handed over by the run that started this one, outside CI, else asked one time while `references` is kept."""
+    import os
+
+    from project_files import is_ci_env, keep
+
+    handed = "" if is_ci_env() else os.environ.get(VERIFIED_ENV, "")
+    if revision in handed.split() or keep(
+        "references", ("verified", revision), lambda: ask(revision)
+    ):
+        VERIFIED.add(revision)
+        return True
+    return False
+
+
+def handover() -> dict[str, str]:
+    """The environment of a child run, with the revisions this run knows upstream CI passed."""
+    import os
+
+    return {**os.environ, VERIFIED_ENV: " ".join(sorted(VERIFIED))}
 
 
 def shared(

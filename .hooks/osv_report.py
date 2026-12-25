@@ -10,6 +10,59 @@ from gate_config import JsonObject
 from project_setup import dependency_free
 
 SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+MALFORMED = "OSV report is incomplete or malformed"
+
+
+class RefusedPackage(ValueError):
+    """A package that cannot pass: its text for the output, and its name and version."""
+
+    def __init__(self, text: str, name: str) -> None:
+        super().__init__(text)
+        self.name = name
+
+
+def refused_package(
+    item: JsonObject, package: JsonObject, name: str, reason: str
+) -> RefusedPackage:
+    from osv_unfixed import FIXED_EVENT, fixed_releases
+
+    found = item.get("vulnerabilities")
+    notices = [
+        (
+            str(entry.get("id")),
+            fixed_releases(
+                entry, str(package.get("ecosystem")), str(package.get("name"))
+            ),
+        )
+        for entry in (found if isinstance(found, list) else [])
+        if isinstance(entry, dict)
+    ]
+    releases = dict.fromkeys(release for _, fixed in notices for release in fixed)
+    text = f"{name}: " + ", ".join(key for key, _ in notices)
+    if reason and not (releases and reason.endswith(FIXED_EVENT)):
+        text += f" (not proven unfixable: {reason})"
+    if releases:
+        text += f"; a fixed release exists; the report names {', '.join(releases)}"
+        if unread := [key for key, fixed in notices if not fixed]:
+            text += f"; none read for {', '.join(unread)}"
+    return RefusedPackage(text, name)
+
+
+def failure_text(refused: dict[str, str], stop: str = "") -> str:
+    """Every refused package, after a line with their count; `stop` is the error that ended the scan early."""
+    head = "OSV reports vulnerable packages: "
+    if len(refused) == 1 and not stop:
+        return head + next(iter(refused))
+    least = "at least " if stop else ""
+    lines = [
+        f"{head}{least}{len(refused)} cannot pass this gate: {', '.join(refused.values())}",
+        *(f"  {text}" for text in refused),
+    ]
+    if stop:
+        lines.append(
+            f"  Hard Eng cannot read the next record, so more packages can fail: {stop}"
+        )
+    return "\n".join(lines)
 
 
 def validate_osv_package(
@@ -17,7 +70,8 @@ def validate_osv_package(
     source: JsonObject,
     layers: list[JsonObject],
     image: bool,
-    unfixed: Callable[[str], object] | None = None,
+    unfixed: Callable[[str], object] | None,
+    silent: set[str],
 ) -> int:
     """1 when the package has vulnerabilities that no release fixes, else 0."""
     package = item["package"]
@@ -33,19 +87,15 @@ def validate_osv_package(
         osv_identity(package, source["path"])
     left = int(item.get("vulnerabilities", []) != [] or item.get("groups", []) != [])
     if left:
-        found = item.get("vulnerabilities")
-        entries = found if isinstance(found, list) else []
-        ids = [str(entry.get("id")) for entry in entries if isinstance(entry, dict)]
         name = f"{package.get('name') or commit}@{package.get('version')}"
-        message = f"OSV reports vulnerable packages: {name}: " + ", ".join(ids)
         if unfixed is None:
-            raise ValueError(message)
+            raise refused_package(item, package, name, "")
         from osv_unfixed import accept_unfixed
 
         try:
-            accept_unfixed(item, unfixed)
+            accept_unfixed(item, unfixed, silent)
         except ValueError as error:
-            raise ValueError(f"{message} (not proven unfixable: {error})") from error
+            raise refused_package(item, package, name, str(error)) from error
     if image:
         origin = package["image_origin_details"]
         if not isinstance(origin, dict):
@@ -82,6 +132,46 @@ def osv_layers(report: JsonObject) -> list[JsonObject]:
     return cast(list[JsonObject], layers)
 
 
+def read_packages(
+    results: list[JsonObject],
+    layers: list[JsonObject],
+    image: bool,
+    unfixed: Callable[[str], object] | None,
+) -> tuple[int, int]:
+    """The count of packages and of those that no release fixes; one ValueError names every refused package."""
+    refused: dict[str, str] = {}
+    silent: set[str] = set()
+    count = open_ = 0
+    try:
+        for result in results:
+            source = result["source"]
+            if not isinstance(source, dict):
+                raise TypeError("OSV source must be an object")
+            if not all(
+                isinstance(source[key], str) and source[key] for key in ("path", "type")
+            ):
+                raise ValueError("OSV report is missing its scan source")
+            packages = result["packages"]
+            if not isinstance(packages, list):
+                raise TypeError("OSV packages must be a list")
+            for item in cast(list[JsonObject], packages):
+                try:
+                    open_ += validate_osv_package(
+                        item, source, layers, image, unfixed, silent
+                    )
+                except RefusedPackage as error:
+                    refused[str(error)] = error.name
+                count += 1
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        if not refused:
+            raise
+        stop = str(error) if isinstance(error, ValueError) else MALFORMED
+        raise ValueError(failure_text(refused, stop)) from error
+    if refused:
+        raise ValueError(failure_text(refused))
+    return count, open_
+
+
 def validate_osv(
     path: Path,
     *,
@@ -112,21 +202,7 @@ def validate_osv(
         if not isinstance(results, list):
             raise TypeError("OSV results must be a list")
         layers = osv_layers(report) if image else []
-        count = open_ = 0
-        for result in results:
-            if not all(
-                isinstance(result["source"][key], str) and result["source"][key]
-                for key in ("path", "type")
-            ):
-                raise ValueError("OSV report is missing its scan source")
-            packages = result["packages"]
-            if not isinstance(packages, list):
-                raise TypeError("OSV packages must be a list")
-            for item in packages:
-                open_ += validate_osv_package(
-                    item, result["source"], layers, image, unfixed
-                )
-                count += 1
+        count, open_ = read_packages(results, layers, image, unfixed)
         if not count:
             raise ValueError("OSV report contains no scanned packages")
         print(
@@ -138,7 +214,7 @@ def validate_osv(
             )
         )
     except (KeyError, TypeError, AttributeError) as error:
-        raise ValueError("OSV report is incomplete or malformed") from error
+        raise ValueError(MALFORMED) from error
 
 
 def validate_osv_image(path: Path) -> None:

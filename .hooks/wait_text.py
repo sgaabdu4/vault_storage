@@ -7,8 +7,9 @@ INTERPRETER_WORD = (
 )
 QUOTE_TEXT = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
 LOOP = re.compile(
-    r"(?:^|[;&|({`]|\b(?:do|then|else)\s)\s*(?:while|until)\b", re.MULTILINE
+    r"(?:^|[;&|({`]|\b(?:do|then|else)\s)\s*(?:while|until|for)\b", re.MULTILINE
 )
+BODY_WORD = re.compile(r"(?:^|[;&|])[ \t]*(do|done)\b", re.MULTILINE)
 SHELL_SLEEP = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)([smhd]?)\b")
 HIDDEN_SLEEP = re.compile(
     r"\btime\.sleep\(\s*(\d+(?:\.\d+)?)|\bselect\(\s*undef\s*,\s*undef\s*,\s*undef\s*,\s*(\d+(?:\.\d+)?)"
@@ -50,9 +51,28 @@ def run_text(command: str) -> str:
     return "\n".join([text, *bodies])
 
 
-def polls(command: str) -> bool:
-    text = run_text(command)
+def waits_in(text: str) -> list[float]:
     waits = [float(value) * UNIT[unit] for value, unit in SHELL_SLEEP.findall(text)]
-    waits += [float(a or b) for a, b in HIDDEN_SLEEP.findall(text)]
-    looped = max(waits, default=0) >= 1 and LOOP.search(text)
-    return bool(looped) or sum(waits) >= 30
+    return waits + [float(a or b) for a, b in HIDDEN_SLEEP.findall(text)]
+
+
+def body(text: str, start: int) -> str:
+    """The text of the loop whose header ends at `start`, up to its own `done`; the rest of the text when it has none."""
+    depth = 0
+    for word in BODY_WORD.finditer(text, start):
+        if word[1] == "do":
+            depth += 1
+        elif depth:
+            depth -= 1
+            if not depth:
+                return text[start : word.start()]
+    return text[start:]
+
+
+def polls(command: str) -> bool:
+    """A `while`, `until` or `for` loop whose own body sleeps 1 second or more, or sleeps that add up to 30 seconds."""
+    text = run_text(command)
+    return sum(waits_in(text)) >= 30 or any(
+        max(waits_in(body(text, loop.end())), default=0) >= 1
+        for loop in LOOP.finditer(text)
+    )

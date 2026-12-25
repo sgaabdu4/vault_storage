@@ -12,7 +12,7 @@ The compatibility fixture requires Dart `>=3.13.0 <4.0.0` and Flutter
 `>=3.47.0`. It solves this application and generator family together:
 
 The fixture passes on Flutter 3.47.9 (the newest 3.47 patch) and on Flutter
-3.50.0; the floor is 3.47.0. This is a tested floor, not a floating "latest" policy. Projects below it must
+3.50.0 and 3.50.2; the floor is 3.47.0. This is a tested floor, not a floating "latest" policy. Projects below it must
 upgrade their SDK constraint, CI image, and local toolchain together; do not add
 legacy branches. Re-run the compatibility fixture before raising the floor.
 
@@ -83,10 +83,10 @@ Flutter/Riverpod packages use both plugins in the root
 ```yaml
 plugins:
   riverpod_lint: ^3.1.9
-  flutter_skill_lints: ^0.15.0
+  flutter_skill_lints: ^0.16.0
 ```
 
-`flutter_skill_lints ^0.15.0` is built against analyzer `^14.4.0`,
+`flutter_skill_lints ^0.16.0` is built against analyzer `^14.4.0`,
 `analyzer_plugin ^0.14.17`, and `analysis_server_plugin ^0.3.23`.
 `riverpod_lint ^3.1.9` shares the analyzer-plugin configuration above.
 
@@ -101,7 +101,7 @@ analyzer `14.4.0`, then runs `dart analyze --fatal-infos` with both plugins.
 Its deliberate probe requires a `flutter_skill_lints` `avoid_null_bang` diagnostic and a
 `riverpod_lint` `missing_provider_scope` diagnostic while rejecting
 `server.pluginError`. It removes the probe before the Flutter test and web
-build. Hard Eng's check of the analyzer exclusions must accept the options and refuse the old`app_localizations*.dart` glob. The Flutter test asserts that `go_router` builds a `MaterialPage` under
+build. The Flutter test asserts that `go_router` builds a `MaterialPage` under
 `MaterialApp.router` and that the generated localizations load.
 
 The fixture uses the top-level hosted plugin configuration without a local path

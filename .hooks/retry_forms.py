@@ -4,6 +4,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 from plans import _is_test
+from project_files import PYTEST_FILES
 from source_scan import JAVASCRIPT
 
 NONZERO = r"(?!\s*(?:0|false|null)\b)\s*\S"
@@ -57,26 +58,19 @@ KEYS = re.compile(r"^\s*(retry)\s*[=:]" + NONZERO)
 PLUGIN_COUNT = re.compile(r"^\s*(retries)\s*[=:]" + NONZERO)
 PLUGIN_OPTION = re.compile(r"^(?!\s*[#;]).*?" + RETRIES_ON)
 TABLE_HEAD = re.compile(r"^\s*(\[[^\[\]=,\"']+\])\s*(?:[#;].*)?$")
-PYTEST_FILES = (
-    "pytest.toml",
-    ".pytest.toml",
-    "pytest.ini",
-    ".pytest.ini",
-    "pyproject.toml",
-    "tox.ini",
-    "setup.cfg",
-)
 PYTEST_TABLES = frozenset(
     {"[tool.pytest.ini_options]", "[tool.pytest]", "[pytest]", "[tool:pytest]"}
 )
 COMMANDS = re.compile(
     r'"(--retry|--retries|--reruns)(?:"|=(?!0")[^"]*")|(-retry-tests-on-failure)'
-    r"|\b(?:vitest|playwright|jest|bun test|pytest)\b[^\n]*?(--retry|--retries|--reruns)\b(?![ =]+0\b)"
+    r"|\b(?:vitest|playwright|jest|bun test|deno test|pytest)\b[^\n]*?(--retry|--retries|--reruns)\b(?![ =]+0\b)"
     r"|(?i:(retryonfailure))"
 )
 BY_NAME = {
     "hard-eng.gates.json": COMMANDS,
     "package.json": COMMANDS,
+    "deno.json": COMMANDS,
+    "deno.jsonc": COMMANDS,
     "bunfig.toml": KEYS,
     "dart_test.yaml": KEYS,
     **dict.fromkeys(PYTEST_FILES, PYTEST_SETTINGS),

@@ -1,19 +1,16 @@
 """CI jobs for a project with Swift: Linux checks, macOS Swift checks and one required check."""
 
-import json
 import os
 import re
 import subprocess
 import sys
-import urllib.request
 from argparse import ArgumentParser, ArgumentTypeError, Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout, suppress
-from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from gate_config import LANGUAGES, GateConfig, Group, JsonObject
+from gate_config import LANGUAGES, GateConfig, Group
 
 JOB_BOUNDARY = re.compile(r"(?m)^(?=  [A-Za-z0-9_-]+:\n)")
 CHECK_BASE_COMMAND = re.compile(
@@ -61,13 +58,65 @@ def add_shard_option(parser: ArgumentParser) -> ArgumentParser:
     return parser
 
 
-def add_walls_command(add_parser: Callable[..., ArgumentParser]) -> None:
+def add_text_commands(add_parser: Callable[..., ArgumentParser]) -> None:
     walls = add_parser(
         "text-walls",
         help="List screen text blocks over the caps, or judge server strings with --stdin",
     )
     walls.add_argument("paths", nargs="*")
     walls.add_argument("--stdin", action="store_true")
+    add_parser(
+        "ui-library", help="Write UI-LIBRARY.md from the ui_library folders"
+    ).add_argument("--write", action="store_true", required=True)
+    e2e_cleanup = add_parser(
+        "e2e-cleanup", help="Check that no tagged E2E leftovers remain"
+    )
+    e2e_cleanup.add_argument("--run-id", default=None)
+    e2e_tag = add_parser("e2e-tag", help="Print a run-scoped tag for E2E-created rows")
+    e2e_tag.add_argument("--run-id", default=None)
+    pr_text = add_parser("pr-text", help="Run the CI PR text check on a PR or file")
+    pr_text.add_argument("--pr", help="PR URL or number")
+    pr_text.add_argument(
+        "--body-file", help="Check a local PR body file without GitHub"
+    )
+    pr_text.add_argument("--base", help="Git comparison base for --body-file")
+    bloat = add_parser(
+        "bloat-audit",
+        help="List ranked test-only modules, thin wrappers and pass-through review candidates",
+    )
+    bloat.add_argument("paths", nargs="*")
+    bloat.add_argument("--limit", type=int, default=25)
+    bloat.add_argument("--json", action="store_true", dest="as_json")
+    audit = add_parser(
+        "bug-audit",
+        help="Rank surviving bug-fix files that lack property-based tests",
+    )
+    audit.add_argument("--since", help="Only inspect commits after this Git ref")
+    audit.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum bug-fix commits to inspect (default: 50)",
+    )
+    audit.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print machine-readable JSON output",
+    )
+    add_parser(
+        "env-config",
+        help="Check modular per-environment config, secret hygiene, and config owners (HE-ENV-CONFIG)",
+    )
+    stack = add_parser(
+        "local-stack",
+        help="Check the running local backend against environments/local.json, tell CI whether a change needs it, or write the missing start script and CI job (HE-ENV-CONFIG)",
+    )
+    stack.add_argument("action", choices=["smoke", "changed", "write"])
+    stack.add_argument("--base", help="Git base for `changed`")
+    stack.add_argument(
+        "--supabase-status", help="Output of `supabase status -o json`; - reads stdin"
+    )
 
 
 def add_scope_options(checks: ArgumentParser) -> None:
@@ -87,6 +136,20 @@ def add_scope_options(checks: ArgumentParser) -> None:
         help="Run only format, lint, types and the file secret scan; the Stop hook uses it",
     )
     checks.add_argument(
+        "--static",
+        action="store_true",
+        help="Run only the read-only analyzer checks (complexity, dead code, duplicates, dependencies, React, security) of the changed packages, with no tests and no check that needs their coverage",
+    )
+    checks.add_argument(
+        "--full",
+        action="store_true",
+        help="Run every gate here, also the tests, security and performance gates that CI runs when the remote base leaves the full check to CI",
+    )
+    checks.add_argument(
+        "--gate",
+        help="Run only the named gate (`<name>` or `<path>/<name>`) and its prerequisite installs",
+    )
+    checks.add_argument(
         "--commit-secrets",
         action="store_true",
         help="Run only the secret scan of the commits since --base, the plan checks and the changed-line text rules; pre-push uses it when CI runs the full check",
@@ -100,29 +163,38 @@ def language_filter(args: Namespace) -> LanguageFilter:
     return LanguageFilter(tuple(args.only_language), tuple(args.skip_language))
 
 
-def language_groups(groups: list[Group], languages: LanguageFilter) -> list[Group]:
-    """Groups of the chosen languages; a group kept by `only` keeps the lockfiles gate of every folder above it."""
+def language_groups(
+    groups: list[Group],
+    languages: LanguageFilter,
+    all_groups: list[Group] | None = None,
+) -> list[Group]:
+    """Groups of the chosen languages; `only` keeps ancestor lockfiles and declared ancestor generated gates."""
     only, skip = languages
     if not only and not skip:
         return groups
 
-    def chosen(group: Group) -> bool:
-        language = group.get("language")
-        return language not in skip and (not only or language in only)
+    def chosen(g: Group) -> bool:
+        return g.get("language") not in skip and (not only or g.get("language") in only)
 
-    paths = [PurePosixPath(group["path"]) for group in groups if chosen(group)]
+    selected = [(g["path"], PurePosixPath(g["path"])) for g in groups if chosen(g)]
+    links: dict[str, set[str]] = {}
+    if only and any("depends_on" in g for g in (all_groups or groups)):
+        from dependency_graph import reachable
+
+        links = reachable([g for g in (all_groups or groups) if "depends_on" in g])
     result: list[Group] = []
     for group in groups:
         if chosen(group):
             result.append(group)
         elif only:
-            installs = [g for g in group["checks"] if g.get("role") == "lockfiles"]
-            if installs and any(
-                PurePosixPath(group["path"]) in p.parents for p in paths
-            ):
+            folder, gpath = PurePosixPath(group["path"]), group["path"]
+            anc = [c for c, p in selected if folder in p.parents]
+            roles = {"lockfiles"} if anc else set()
+            if group.get("language") and any(gpath in links.get(c, ()) for c in anc):
+                roles.add("generated")
+            if installs := [g for g in group["checks"] if g.get("role") in roles]:
                 result.append({**group, "checks": installs})
-    names = ", ".join(group["path"] for group in result) or "none"
-    print(f"Language filter: checking {names}")
+    print(f"Language filter: checking {', '.join(g['path'] for g in result) or 'none'}")
     return result
 
 
@@ -135,94 +207,219 @@ def impact_runner(groups: list[Group]) -> str:
     return "macos-latest" if has_swift(groups) else "ubuntu-latest"
 
 
-BUN_RELEASES = "https://api.github.com/repos/oven-sh/bun/releases?per_page=5"
 EXACT_VERSION = re.compile(r"\d+\.\d+\.\d+")
-BUN_TAG = re.compile(r"bun-v(\d+\.\d+\.\d+)")
 
 
-def bun_releases() -> list[JsonObject]:
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "hard-eng"}
-    if token := os.environ.get("GH_TOKEN"):
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(BUN_RELEASES, headers=headers)
-    with urllib.request.urlopen(request, timeout=10) as response:
-        releases = json.load(response)
-    return [item for item in releases if isinstance(item, dict)]
-
-
-def released_bun(release: JsonObject, cutoff: datetime) -> str | None:
-    tag, stamp = release.get("tag_name"), release.get("published_at")
-    found = BUN_TAG.fullmatch(tag) if isinstance(tag, str) else None
-    if (
-        found is None
-        or release.get("draft") is not False
-        or release.get("prerelease") is not False
-        or not isinstance(stamp, str)
-        or datetime.fromisoformat(stamp) > cutoff
-    ):
-        return None
-    return found[1]
-
-
-def bootstrap_bun(
-    tools: list[str], releases: Callable[[], list[JsonObject]] | None = None
-) -> str | None:
+def bootstrap_bun(tools: list[str]) -> str | None:
     """An exact Bun version lets a runner's installed or cached Bun serve setup-bun."""
     pinned = next((tool[4:] for tool in tools if tool.startswith("bun@")), "")
     if EXACT_VERSION.fullmatch(pinned):
         return pinned
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return None
-    from tool_setup import RELEASE_AGE_SECONDS
+    from tool_setup import TOOL_VERSIONS
 
-    cutoff = datetime.now(UTC) - timedelta(seconds=RELEASE_AGE_SECONDS)
-    try:
-        versions = [
-            released_bun(release, cutoff) for release in (releases or bun_releases)()
-        ]
-    except (OSError, ValueError):
-        return None
-    return max(
-        (version for version in versions if version),
-        key=lambda version: tuple(map(int, version.split("."))),
-        default=None,
-    )
+    return TOOL_VERSIONS["bun"]
+
+
+def _print_impact_tools(
+    root: Path, needed: list[Group], tools: list[str], is_shard: bool
+) -> None:
+    print("tools=" + " ".join(tools))
+    if not is_shard:
+        from tool_setup import required_native_packages
+
+        if native := required_native_packages(root, needed):
+            print("native_tools=" + " ".join(native))
 
 
 def impact_outputs(
-    root: Path, base: str, proven: Callable[[str], bool], languages: LanguageFilter
+    root: Path,
+    base: str,
+    proven: Callable[..., bool],
+    languages: LanguageFilter,
+    shard: str | None = None,
 ) -> int:
     """Tell CI the runner, the tools and whether Swift is affected, before tools exist."""
+    from ci_mise_cache import mise_store_kept, proven_outputs
     from ci_setup import impact_tools, push_base, require_ci_base
-    from gate_config import affected_groups, parse_config
+    from dependency_graph import DOCS_ROLES
+    from gate_config import affected_groups, config_groups, parse_config
+    from gate_times import STORE_VARIABLE
+    from project_files import KEPT, keeping
 
     require_ci_base(base, root)
     base = push_base(root, base) or base
-    done = False
-    with redirect_stdout(sys.stderr), suppress(OSError, subprocess.SubprocessError):
-        done = proven(base)
+    done = carried = history = False
+    kept_store = bool(os.environ.get(STORE_VARIABLE))
+    mise_kept = mise_store_kept()
+    is_shard = str(shard).isdecimal() or bool(os.environ.get("CI_NODE_INDEX"))
+    skip_carry = (
+        is_shard
+        or os.environ.get("GITHUB_JOB") in {"impact", "local-stack"}
+        or os.environ.get("CI_JOB_NAME") == "local-stack"
+    )
+    with (
+        redirect_stdout(sys.stderr),
+        suppress(OSError, subprocess.SubprocessError),
+        keeping("references", "listings"),
+    ):
+        done = proven(base, judge=None)
+        history = ("release", str(root)) in KEPT["references"] and not is_shard
+        if done and not is_shard:
+            from debt_change import judged_update
+
+            done = not judged_update(root, base)
+        if done and not kept_store and not skip_carry:
+            from ci_usage import carry_proven_cache
+
+            carried = carry_proven_cache(root)
+    if kept_store:
+        print("gate_store=kept")
+    if mise_kept:
+        print("mise_store=kept")
     if done:
-        print("docs_only=true\nrunner=" + impact_runner([]) + "\napple=false")
-        if bun := bootstrap_bun([]):
-            print(f"bun={bun}")
+        if shard is not None and shard.isdecimal():
+            from shards import mark_shard
+
+            mark_shard(root, shard, True)
+        apple, tail = proven_outputs(
+            root, base, shard, languages, carried, mise_kept, is_shard, skip_carry
+        )
+        print(
+            f"docs_only=true\nproven={'false' if history else 'true'}\nrunner="
+            + impact_runner([])
+            + f"\napple={str(apple).lower()}"
+            + tail
+        )
         return 0
     config = parse_config((root / "hard-eng.gates.json").read_text())
-    groups: list[Group] = [
-        *config["packages"],
-        {"path": ".", "checks": config["shared"]},
-    ]
-    with redirect_stdout(sys.stderr):
+    groups = config_groups(config)
+    with redirect_stdout(sys.stderr), keeping("listings"):
         selected = affected_groups(root, groups, base)
         needed = language_groups(selected, languages)
-    docs_only = bool(config["packages"]) and len(selected) == 1
+        if shard is not None:
+            from shards import shard_groups
+
+            needed = shard_groups(needed, shard)
+        tools = impact_tools(root, needed, groups, base)
+    docs_only = (
+        bool(config["packages"])
+        and len(selected) == 1
+        and all(gate.get("role") in DOCS_ROLES for gate in selected[0]["checks"])
+    )
     print(f"docs_only={str(docs_only).lower()}")
-    tools = impact_tools(root, needed)
-    print("tools=" + " ".join(tools))
+    _print_impact_tools(root, needed, tools, is_shard)
     print("runner=" + impact_runner(selected))
     print(f"apple={str(has_swift(selected)).lower()}")
     if bun := bootstrap_bun(tools):
         print(f"bun={bun}")
     return 0
+
+
+STORE_SKIP = "steps.impact.outputs.gate_store != 'kept'"
+BASE_CACHE_CLAUSE = "steps.impact.outputs.base_cache == 'true'"
+PERMISSIONS = "  pull-requests: read # Find the merged PR whose passed checks cover a base-branch push.\n"
+
+
+def already_grouped(expr: str) -> bool:
+    if not (expr.startswith("(") and expr.endswith(")")):
+        return False
+    depth = 0
+    for index, char in enumerate(expr):
+        depth += (char == "(") - (char == ")")
+        if depth == 0 and index < len(expr) - 1:
+            return False
+    return depth == 0
+
+
+def with_store_skip(text: str, *, add_base_cache: bool = False) -> str:
+    """Each record step, as the project has it, also skips when `impact` reports a kept gate store; when `add_base_cache` is set, Save steps also run on carried base caches in the same YAML pass."""
+    import yaml
+
+    from shards import RECORD_STEP, SAVE_STEP, SHARE_STEP
+
+    save_name = SAVE_STEP.partition("name: ")[2].strip()
+    names = {
+        step.partition("name: ")[2].strip()
+        for step in (RECORD_STEP, SAVE_STEP, SHARE_STEP)
+    }
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        return text
+    nodes: list[yaml.Node] = [root] if root else []
+    edits: list[tuple[int, int, str]] = []
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, yaml.SequenceNode):
+            nodes.extend(node.value)
+        elif isinstance(node, yaml.MappingNode):
+            nodes.extend(value for _, value in node.value)
+            pairs = {
+                key.value: (key, value)
+                for key, value in node.value
+                if isinstance(key, yaml.ScalarNode)
+            }
+            named = pairs.get("name")
+            if not (
+                named
+                and isinstance(named[1], yaml.ScalarNode)
+                and named[1].value in names
+            ):
+                continue
+            want_base = add_base_cache and named[1].value == save_name
+            if (found := pairs.get("if")) is None:
+                line = text.find("\n", named[1].end_mark.index) + 1 or len(text)
+                column = named[0].start_mark.column
+                edits.append((line, line, f"{' ' * column}if: {STORE_SKIP}\n"))
+            elif isinstance(found[1], yaml.ScalarNode) and (
+                STORE_SKIP not in found[1].value
+                or (want_base and BASE_CACHE_CLAUSE not in found[1].value)
+            ):
+                start, end = found[1].start_mark.index, found[1].end_mark.index
+                written = joined_condition(
+                    text[start:end],
+                    found[1].value,
+                    found[1].style,
+                    add_base_cache=want_base,
+                )
+                edits.append((start, end, written))
+    for start, end, value in sorted(edits, reverse=True):
+        text = text[:start] + value + text[end:]
+    return text
+
+
+def joined_condition(
+    source: str,
+    condition: str,
+    style: str | None,
+    *,
+    add_base_cache: bool = False,
+) -> str:
+    """The text that replaces a step's condition, `source`, once the kept-store skip (and optional carried base-cache branch) joins it."""
+    import json
+
+    condition = condition.strip()
+    wrapped = condition.startswith("${{") and condition.endswith("}}")
+    inner = condition[3:-2].strip() if wrapped else condition
+    has_store = STORE_SKIP in inner
+    if add_base_cache and BASE_CACHE_CLAUSE not in inner:
+        suffix = f" && {STORE_SKIP}"
+        core = inner[: -len(suffix)].strip() if inner.endswith(suffix) else inner
+        grouped = core if already_grouped(core) else f"({core})"
+        inner = f"({grouped} || {BASE_CACHE_CLAUSE})"
+        has_store = False
+    joined = (
+        inner
+        if has_store
+        else f"({inner}) && {STORE_SKIP}"
+        if "||" in inner and not already_grouped(inner)
+        else f"{inner} && {STORE_SKIP}"
+    )
+    written = f"${{{{ {joined} }}}}" if wrapped else joined
+    tail = source[len(source.rstrip()) :]
+    return (json.dumps(written) if style else written) + tail
 
 
 LINUX_RUNNER = "vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-latest'"
@@ -241,6 +438,7 @@ IMPACT_BASE = (
     "          BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha"
     " || github.event.before }}\n"
 )
+IMPACT_TOKEN = "          GH_TOKEN: ${{ github.token }}\n"
 OLD_OUTPUT = "      runner: ${{ steps.impact.outputs.runner }}\n"
 OLD_FALLBACK = '|| echo runner=ubuntu-latest >> "$GITHUB_OUTPUT"'
 FALLBACK = "|| printf 'runner=ubuntu-latest\\napple=true\\n' >> \"$GITHUB_OUTPUT\""
@@ -252,7 +450,7 @@ RUNNER_JOB = (
     + "      apple: ${{ steps.impact.outputs.apple }}\n    steps:\n%s"
     + "      - name: Choose the runner\n        id: impact\n        env:\n"
     + IMPACT_BASE
-    + "          GH_TOKEN: ${{ github.token }}\n"
+    + IMPACT_TOKEN
     + '        run: python3 .hooks/hard-eng.py impact --base "$BASE_SHA" >> "$GITHUB_OUTPUT" '
     + FALLBACK
     + "\n\n"
@@ -337,19 +535,53 @@ def migrate_swift_runner(config: GateConfig, content: str) -> str:
 
 
 BUN_LATEST = re.compile(
-    r"(?m)^(      - uses: oven-sh/setup-bun@[^\n]*\n        with:\n          bun-version: )latest$"
+    r"(?m)^(      - uses: oven-sh/setup-bun@[^\n]*\n(?:        if: [^\n]*\n)?        with:\n          bun-version: )latest$"
 )
-BUN_VERSION = "${{ steps.impact.outputs.bun || 'latest' }}"
 
 
 def migrate_bun_version(content: str) -> str:
     """Ask setup-bun for the exact version the impact step resolved, in every job that has that step."""
+    from tool_setup import TOOL_VERSIONS
+
+    bun_version = "${{ steps.impact.outputs.bun || '" + TOOL_VERSIONS["bun"] + "' }}"
     jobs = JOB_BOUNDARY.split(content)
     return "".join(
-        BUN_LATEST.sub(lambda match: match[1] + BUN_VERSION, job)
+        BUN_LATEST.sub(lambda match: match[1] + bun_version, job)
         if "        id: impact\n" in job
         else job
         for job in jobs
+    )
+
+
+MISE_PACKAGE_LINE = re.compile(
+    r'(?m)^( *echo "MISE_PACKAGE=@jdxcode/mise-.*\)@)[^"\n]+(")$'
+)
+HARD_ENG_CHECK_STEP = re.compile(
+    r"(?m)^[^\n]*mise --no-config install [^\n]*&&\n[^\n]*mise --no-config exec [^\n]*"
+    r" -- uv run --no-project --with pyyaml python \.hooks/hard-eng\.py check\b[^\n]*"
+)
+DOCS_ONLY_STEP = re.compile(
+    r"(?ms)^ +- name: Run the secret scan for docs-only changes\n.*?(?=^ +- |\Z)"
+)
+UV_LATEST = re.compile(r"(?<![\w-])uv@latest(?![\w.+-])")
+UV_TOOL = re.compile(r"(?<![\w-])uv@[\w.+-]+")
+BUN_FALLBACK = re.compile(r"(steps\.impact\.outputs\.bun \|\| ')[^']*(')")
+
+
+def migrate_tool_pins(content: str) -> str:
+    """Hard Eng's own launcher, Bun and docs-only uv lines follow the table; a project's exact uv stays, `uv@latest` takes the pin."""
+    from tool_setup import TOOL_VERSIONS as versions
+
+    content = MISE_PACKAGE_LINE.sub(
+        lambda found: found[1] + versions["mise"] + found[2], content
+    )
+    uv = "uv@" + versions["uv"]
+    content = HARD_ENG_CHECK_STEP.sub(
+        lambda found: UV_LATEST.sub(uv, found[0]), content
+    )
+    content = DOCS_ONLY_STEP.sub(lambda found: UV_TOOL.sub(uv, found[0]), content)
+    return BUN_FALLBACK.sub(
+        lambda found: found[1] + versions["bun"] + found[2], content
     )
 
 
@@ -368,32 +600,63 @@ def migrate_runner_variable(content: str) -> str:
     return content
 
 
+def lacks_history_scan(config: Mapping[str, object]) -> bool:
+    shared = config.get("shared")
+    return config.get("scan_git_history", True) is False or not any(
+        isinstance(gate, dict) and gate.get("role") == "secrets-history"
+        for gate in (shared if isinstance(shared, list) else [])
+    )
+
+
+def is_sharded(config: Mapping[str, object]) -> bool:
+    packages = config.get("packages")
+    return any(
+        isinstance(gate, dict) and "shards" in gate
+        for package in (packages if isinstance(packages, list) else [])
+        if isinstance(package, dict)
+        for gate in (package.get("checks") or [])
+    )
+
+
+def needs_workflow(gap: str) -> str:
+    return f"a workflow that runs `hard-eng.py check` on every pull request: {gap}"
+
+
 def load_checked_policy(
     root: Path, config: GateConfig, workflow_checked: bool = False
 ) -> None:
-    """Load the shipping policy; leaving the push check to CI needs that CI and a commit secret scan. A run inside the workflow needs no check of the workflow."""
+    """Load the shipping policy; leaving the push check to CI needs that CI and a commit secret scan. A run inside the workflow needs no check of the workflow. A policy without the key runs the full check here, and one line says that setup writes it."""
     from shipping import ShippingError, load_policy
 
     policy = load_policy(root)
-    if policy is None or policy["pre_push_checks"] != "ci":
+    if policy is None:
         return
-    if config.get("scan_git_history", True) is False or not any(
-        gate.get("role") == "secrets-history" for gate in config["shared"]
+    shipping = config.get("shipping")
+    if (
+        policy["pre_push_checks"] == "local"
+        and isinstance(shipping, dict)
+        and "pre_push_checks" not in shipping
     ):
+        print(
+            'Hard Eng: shipping pre_push_checks is not set, so the full check runs here. Setup writes "ci" once the project has the Hard Eng CI workflow and the secrets-history gate.',
+            file=sys.stderr,
+        )
+    if policy["pre_push_checks"] != "ci":
+        return
+    if lacks_history_scan(config):
         raise ShippingError(
             'shipping pre_push_checks "ci" needs the secrets-history gate and '
             "scan_git_history on: pre-push still scans the pushed commits for secrets"
         )
-    sharded = any("shards" in g for p in config["packages"] for g in p["checks"])
-    if not workflow_checked and (gap := ci_check_gap(root, sharded)):
+    if not workflow_checked and (gap := ci_check_gap(root, is_sharded(config))):
         raise ShippingError(
-            f'shipping pre_push_checks "ci" needs a workflow that runs `hard-eng.py check` '
-            f"on every pull request: {gap}. Branch protection cannot be read offline, "
-            "so it is not checked"
+            f'shipping pre_push_checks "ci" needs {needs_workflow(gap)}. '
+            "Branch protection cannot be read offline, so it is not checked"
         )
 
 
-PAIRED_CONDITION = re.compile(r"[\w.\-]+ != 'true'")
+PROVEN_GUARD = "steps.impact.outputs.proven != 'true' && "
+PAIRED_CONDITION = re.compile(r"([\w.\-]+) != 'true'")
 
 
 def workflow_jobs(workflow: object) -> dict[object, object]:
@@ -478,8 +741,17 @@ def check_scope(command: str) -> str:
         return "part"
     if "--shard" not in words[:-1]:
         return ""
-    value = words[words.index("--shard") + 1]
-    return value if value in {"rest", "merge"} else "part"
+    return shard_scope(words[words.index("--shard") + 1])
+
+
+def shard_scope(shard: str | None) -> str:
+    return "" if shard is None else shard if shard in {"rest", "merge"} else "part"
+
+
+def merging_in_workflow(shard: str | None) -> bool:
+    from project_files import is_ci_env
+
+    return shard == "merge" and is_ci_env()
 
 
 def job_always_runs(name: object, jobs: dict[object, object]) -> bool:
@@ -556,15 +828,13 @@ def shell_runs_it(raw: str, text: str, start: int) -> bool:
 
 def step_runs_check(job: object, step: object, scope: str = "") -> bool:
     """The step runs `check` whole, or the one `scope` of its shards, and neither the job, the step nor the shell line turns a failure into a pass."""
-    from ci_setup import HARD_ENG_CHECK_COMMAND
-    from workflow_blocking import SAFE_FALSE
+    from workflow_blocking import SAFE_FALSE, read_run
 
     if not isinstance(job, dict) or not isinstance(step, dict):
         return False
     if any(n.get("continue-on-error", False) not in SAFE_FALSE for n in (job, step)):
         return False
-    raw = str(step.get("run")).replace("\\\n", " ")
-    text = "\n".join(without_comment(line) for line in raw.splitlines())
+    raw, text = read_run(step)
     return any(
         whole_check_arguments(m[0])
         and check_scope(m[0]) == scope
@@ -574,20 +844,47 @@ def step_runs_check(job: object, step: object, scope: str = "") -> bool:
     )
 
 
+def _valid_impact_step(steps: list[object]) -> bool:
+    from workflow_blocking import step_hits
+
+    return any(
+        isinstance(step, dict)
+        and step.get("id") == "impact"
+        and ".hooks/hard-eng.py impact " in str(step.get("run", ""))
+        and not step_hits(step)
+        for step in steps
+    )
+
+
+def _paired_match(
+    condition: str, conditions: set[str | None], valid_impact: bool
+) -> bool:
+    if condition.startswith(PROVEN_GUARD):
+        if not valid_impact:
+            return False
+        prefix = PROVEN_GUARD
+    else:
+        prefix = ""
+    match = PAIRED_CONDITION.fullmatch(condition.removeprefix(prefix))
+    return match is not None and f"{prefix}{match[1]} == 'true'" in conditions
+
+
 def job_covers(
     name: object, job: object, jobs: dict[object, object], scope: str
 ) -> bool:
     """An always-running job whose steps for `scope` cover every case: one has no `if`, or two have the `== 'true'` and `!= 'true'` forms of one condition."""
-    steps = job.get("steps") if isinstance(job, dict) else None
+    raw_steps = job.get("steps") if isinstance(job, dict) else None
+    steps: list[object] = (
+        raw_steps if isinstance(raw_steps, list) and job_always_runs(name, jobs) else []
+    )
     conditions = {
         skips_a_run(step)
-        for step in (steps if job_always_runs(name, jobs) else None) or []
-        if step_runs_check(job, step, scope)
+        for step in steps
+        if isinstance(step, dict) and step_runs_check(job, step, scope)
     }
+    valid_impact = _valid_impact_step(steps)
     return None in conditions or any(
-        isinstance(c, str)
-        and PAIRED_CONDITION.fullmatch(c)
-        and c.replace("!= 'true'", "== 'true'") in conditions
+        isinstance(c, str) and _paired_match(c, conditions, valid_impact)
         for c in conditions
     )
 
@@ -604,16 +901,50 @@ def runs_whole_check(workflow: object, sharded: bool = False) -> bool:
 
 def ci_check_gap(root: Path, sharded: bool = False) -> str | None:
     """Why no workflow runs the check on every pull request, or None when one does."""
+    from forge import detect_forge
+
+    if detect_forge(root) == "gitlab":
+        from gitlab_ci import gitlab_ci_check_gap
+
+        return gitlab_ci_check_gap(root, sharded)
+    from workflow_blocking import policy_gap
+
+    return policy_gap(
+        {path.name: path.read_text() for path in project_workflows(root)}, sharded
+    )
+
+
+PR_TEXT = ".github/workflows/pr-text.yml"
+HARD_ENG_CHECK_COMMAND = re.compile(r"\.hooks/hard-eng\.py\s+check(?=\s|$)[^\n;|&]*")
+
+
+def is_project_workflow(relative: str) -> bool:
+    return PurePosixPath(relative).suffix in {".yml", ".yaml"} and relative != PR_TEXT
+
+
+def project_workflows(root: Path) -> list[Path]:
+    return [
+        path
+        for path in (root / ".github/workflows").glob("*")
+        if path.is_file() and is_project_workflow(path.relative_to(root).as_posix())
+    ]
+
+
+def parse_workflows(texts: dict[str, str]) -> dict[str, object]:
+    """Each workflow text that is valid YAML, by file name."""
     import yaml
 
-    from ci_setup import project_workflows
-
     loaded: dict[str, object] = {}
-    for path in project_workflows(root):
+    for name, text in texts.items():
         try:
-            loaded[path.name] = yaml.safe_load(path.read_text())
+            loaded[name] = yaml.safe_load(text)
         except yaml.YAMLError:
             continue
+    return loaded
+
+
+def workflow_gap(loaded: dict[str, object], sharded: bool) -> str | None:
+    """Why no workflow runs the check on every pull request, or None when one does; one judge for a checkout and for a revision."""
     gap = "no workflow in .github/workflows runs it on every pull_request, directly or by calling the one that has only workflow_call"
     for name, workflow in loaded.items():
         if not runs_whole_check(workflow, sharded):
@@ -645,3 +976,17 @@ def called_gap(loaded: dict[str, object], name: str) -> str | None:
         else:
             return ""
     return found
+
+
+def migrate_impact_token(content: str) -> str:
+    """Give the impact step the token it needs to find an already-proven change."""
+    start = content.find("        id: impact\n")
+    if start < 0:
+        return content
+    end = content.find("      - ", start)
+    end = len(content) if end < 0 else end
+    step = content[start:end]
+    if IMPACT_TOKEN in step or IMPACT_BASE not in step:
+        return content
+    step = step.replace(IMPACT_BASE, IMPACT_BASE + IMPACT_TOKEN, 1)
+    return content[:start] + step + content[end:]

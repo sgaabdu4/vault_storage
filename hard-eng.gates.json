@@ -314,6 +314,7 @@
     "ui_paths": ["example/lib/**"],
     "ci_seconds": 600,
     "pre_push_seconds": 600,
-    "delivery": []
+    "delivery": [],
+    "pre_push_checks": "ci"
   }
 }

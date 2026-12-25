@@ -13,22 +13,16 @@ from typing import NamedTuple
 from comments import is_test_path
 from flutter_screens import screen_files
 from generated_marks import generated_sources
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, UNOWNED, left_out
+from sentence_measure import (
+    CLOSERS,
+    HAS_LETTER_OR_DIGIT,
+    SENTENCE_ENDS,
+    SLOT,
+    measure_line,
+)
 from text_readers import Block, FileBlocks, read
 
-SLOT = ""
-WORD = re.compile(r"\S+")
-HAS_LETTER_OR_DIGIT = re.compile(r"[^\W_]")
-CLOSERS = "\"')]}”’»"
-OPENERS = "\"'“‘("
-SENTENCE_ENDS = (".", "!", "?", "…")
-CJK_ENDS = ("。", "！", "？")
-ABBREVIATIONS = frozenset(
-    ("e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "st.", "no.")
-    + ("approx.", "incl.", "min.", "max.", "a.m.", "p.m.")
-)
-DOTTED = re.compile(r"^(?:[^\W\d_]\.)+$")
-CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿]+")
 CJK_END = re.compile(r"([。！？])")
 KEYS = {
     "words_per_block": 25,
@@ -105,50 +99,6 @@ def flatten(parts: list[object]) -> str:
     return "".join(out)
 
 
-def word_weight(token: str) -> int:
-    if SLOT in token:
-        return 1
-    if not HAS_LETTER_OR_DIGIT.search(token):
-        return 0
-    runs = CJK.findall(token)
-    if not runs:
-        return 1
-    rest = HAS_LETTER_OR_DIGIT.search(CJK.sub("", token))
-    return sum((len(run) + 1) // 2 for run in runs) + bool(rest)
-
-
-def ends_sentence(token: str, following: str | None) -> bool:
-    core = token.rstrip(CLOSERS)
-    if core.endswith(CJK_ENDS):
-        return True
-    if not core.endswith(SENTENCE_ENDS):
-        return False
-    if following is None:
-        return True
-    if core.lower() in ABBREVIATIONS or DOTTED.match(core):
-        return False
-    head = following.lstrip(CLOSERS + OPENERS)[:1]
-    return head == SLOT or head.isupper() or head.isdigit() or not head.isalpha()
-
-
-def measure_line(text: str) -> tuple[int, int, int]:
-    tokens = WORD.findall(text)
-    words = sentences = longest = current = 0
-    for index, token in enumerate(tokens):
-        weight = word_weight(token)
-        words += weight
-        current += weight
-        following = tokens[index + 1] if index + 1 < len(tokens) else None
-        if current and ends_sentence(token, following):
-            sentences += 1
-            longest = max(longest, current)
-            current = 0
-    if current:
-        sentences += 1
-        longest = max(longest, current)
-    return words, sentences, longest
-
-
 def measure(parts: list[object]) -> tuple[int, int, int]:
     """Words, sentences and the longest sentence of one block; a line break ends a sentence."""
     lines = [
@@ -223,7 +173,6 @@ def reader_query(
 
 PLAIN_WORD = re.compile(r"[A-Za-z]+(?:'[a-z]+)?")
 SCREEN_SUFFIXES = (".tsx", ".jsx")
-UNOWNED_FOLDERS = (".hooks/", ".agents/", ".claude/")
 USER_LITERAL = "UserContent holds literal text. Pass the text as an expression, for example {item.text}"
 STORED_TEXT = (
     "Stored text `{field}` shows in full. Render it inside UserContent, or clamp it "
@@ -331,7 +280,7 @@ def judged(name: str, blocks: list[Block], caps: Caps) -> list[Finding]:
 def in_scope(name: str, caps: Caps, flutter: set[str]) -> bool:
     return (
         (name.endswith(SCREEN_SUFFIXES) or name in flutter)
-        and not name.startswith(UNOWNED_FOLDERS)
+        and not name.startswith(UNOWNED)
         and ".stories." not in name
         and not is_test_path(PurePosixPath(name))
         and (not caps.paths or any(fnmatchcase(name, glob) for glob in caps.paths))
@@ -387,8 +336,9 @@ def read_all(
 
 def old_names(root: Path, point: str) -> dict[str, str]:
     """The base name of each renamed file, from one git call made only when a finding exists."""
+    renames = ["git", "diff", "-M", "--name-status", "-z", point, "--"]
     listing = subprocess.check_output(
-        ["git", "diff", "-M", "--name-status", "-z", point, "--"], cwd=root, text=True
+        [*renames, *left_out()], cwd=root, text=True
     ).split("\0")
     names: dict[str, str] = {}
     index = 0

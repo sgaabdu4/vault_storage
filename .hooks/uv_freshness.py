@@ -56,7 +56,9 @@ def declared_requirement(
     return f"{name}>={target}"
 
 
-def uv_steps(directory: Path, text: str, stale: list[Stale]) -> str:
+def uv_steps(directory: Path, text: str, stale: list[Stale], on_base: bool) -> str:
+    from dependency_bump import repair_step
+
     targets = {name: target for name, _, target in stale}
     roots: list[str] = []
     plans: dict[tuple[str, tuple[str, ...]], list[tuple[str, str]]] = {}
@@ -93,7 +95,7 @@ def uv_steps(directory: Path, text: str, stale: list[Stale]) -> str:
             by_hand.append(
                 f"Raise {raised} by hand where {package} declares its dynamic dependencies, then run `uv lock`."
             )
-    parts = [
-        f"Run `{'`, then `'.join(commands)}` in a separate PR first (baseline repair)."
-    ] * bool(commands)
+    parts = [repair_step(f"Run `{'`, then `'.join(commands)}`", on_base)] * bool(
+        commands
+    )
     return " ".join([*parts, *by_hand])
