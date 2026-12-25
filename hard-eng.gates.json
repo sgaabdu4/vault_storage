@@ -26,6 +26,10 @@
           ]
         },
         {
+          "name": "browser-download-coverage",
+          "command": ["dart", "run", "test/browser/browser_coverage.dart"]
+        },
+        {
           "name": "dart-test",
           "role": "tests",
           "command": [
@@ -35,6 +39,7 @@
             "--machine",
             "--coverage",
             "--coverage-path=coverage/lcov.info",
+            "--merge-coverage",
             "--concurrency=1"
           ],
           "report": {
@@ -42,10 +47,6 @@
             "tests": "coverage/tests.jsonl",
             "coverage": "coverage/lcov.info"
           }
-        },
-        {
-          "name": "browser-download-coverage",
-          "command": ["dart", "run", "test/browser/browser_coverage.dart"]
         },
         {
           "name": "dart-decimate",

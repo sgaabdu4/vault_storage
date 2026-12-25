@@ -4,7 +4,7 @@ Status: Complete
 
 ## Outcome + scope
 
-Thirty-eight tests that repeat another test word for word are gone. The kept test of `deleteFile` now also proves that the stored files are deleted, which no test proved before. The settings name the folder of the shared screen parts. The browser check adds its lines to the report of the tests after the tests, so a second test run can no longer replace the joined report. Non-goals: a change to the package, a new version.
+Thirty-eight tests that repeat another test word for word are gone. The kept test of `deleteFile` now also proves that the stored files are deleted, which no test proved before. The settings name the folder of the shared screen parts. Non-goals: a change to the package, a new version.
 
 ## Sources + coverage
 
@@ -13,8 +13,8 @@ Deliverables: None
 
 ## Repository context
 
-Owners: `test/src/` (tests), `test/browser/browser_coverage.dart` (browser check and its report), `hard-eng.gates.json` (settings), `hard-eng.debt.json` (record of the old findings).
-Same cause: N/A — no bug in the package. No other project uses `--merge-coverage`. A copy counts only when its body and every `setUp` and `tearDown` around it are the same text.
+Owners: `test/src/` (tests), `hard-eng.gates.json` (settings), `hard-eng.debt.json` (record of the old findings).
+Same cause: N/A — no bug in the package. A copy counts only when its body and every `setUp` and `tearDown` around it are the same text.
 Single source: each behavior has one test; the list below names the kept one.
 
 ## Decisions + authorization
@@ -89,10 +89,10 @@ N/A — tests and settings with no visual surface.
 ## Verification
 
 Result: Passed
-Evidence: All 430 tests pass. The joined report holds 979 covered lines, as many as before the change of the browser check. Sixteen faults were planted in `lib/src/vault_storage_impl.dart`, one for each behavior that the copies looked at. The kept tests noticed fifteen. The last one, a deletion that leaves the stored secure file, was noticed by neither the old nor the kept tests; the repaired test notices it.
+Evidence: All 430 tests pass. Sixteen faults were planted in `lib/src/vault_storage_impl.dart`, one for each behavior that the copies looked at. The kept tests noticed fifteen. The last one, a deletion that leaves the stored secure file, was noticed by neither the old nor the kept tests; the repaired test notices it.
 E2E: N/A — no product code changes.
 Real service: N/A — no changed code calls an outside service.
-Retro: Failed check: `dart-decimate` saw no covered lines, because the second run of changed tests kept `--merge-coverage` and wrote its own small report → the test gate no longer uses that option.
+Retro: Failed check: `dart-decimate` saw no covered lines, because the second run of changed tests keeps `--merge-coverage` and writes its own small report → the installed check must drop that option or be replaced; this change waits for it.
 
 Delivery target: Merge
 Delivery: Pending — PR checks green, merge. No release follows, because the version stays the same.

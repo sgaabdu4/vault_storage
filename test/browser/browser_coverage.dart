@@ -27,7 +27,6 @@ Future<void> main() async {
   final profile = await Directory.systemTemp.createTemp('vault-browser-coverage-');
   try {
     await collect(bundle, base, profile, server.port);
-    await _addTo(File('coverage/lcov.info'), base);
     stdout.writeln(
       'Browser downloads: bytes, MIME types, filename, anchor cleanup and URL revocation passed.',
     );
@@ -36,19 +35,6 @@ Future<void> main() async {
     await served;
     await profile.delete(recursive: true);
   }
-}
-
-Future<void> _addTo(File report, File lines) async {
-  if (!report.existsSync()) return;
-  final joined = await Process.run('lcov', [
-    '--add-tracefile',
-    report.path,
-    '--add-tracefile',
-    lines.path,
-    '--output-file',
-    report.path,
-  ]);
-  if (joined.exitCode != 0) throw BrowserCheckFailure('${joined.stdout}\n${joined.stderr}');
 }
 
 Future<void> _serve(HttpRequest request, File bundle) async {
