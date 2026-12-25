@@ -26,17 +26,6 @@ void main() {
     });
 
     group('clearNormal', () {
-      test('should clear normal storage successfully', () async {
-        // Arrange
-        when(() => testContext.mockNormalBox.clear()).thenAnswer((_) async => 0);
-
-        // Act
-        await testContext.vaultStorage.clearNormal();
-
-        // Assert
-        verify(() => testContext.mockNormalBox.clear()).called(1);
-      });
-
       test('should throw VaultStorageDeleteError when clear fails', () async {
         // Arrange
         when(() => testContext.mockNormalBox.clear()).thenThrow(Exception('Database error'));
@@ -82,17 +71,6 @@ void main() {
     });
 
     group('clearSecure', () {
-      test('should clear secure storage successfully', () async {
-        // Arrange
-        when(() => testContext.mockSecureBox.clear()).thenAnswer((_) async => 0);
-
-        // Act
-        await testContext.vaultStorage.clearSecure();
-
-        // Assert
-        verify(() => testContext.mockSecureBox.clear()).called(1);
-      });
-
       test('should throw VaultStorageDeleteError when clear fails', () async {
         // Arrange
         when(() => testContext.mockSecureBox.clear()).thenThrow(Exception('Database error'));

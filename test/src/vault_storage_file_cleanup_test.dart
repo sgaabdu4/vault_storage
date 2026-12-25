@@ -456,6 +456,21 @@ void main() {
         await testContext.vaultStorage.deleteFile(key);
 
         // Assert
+        verify(
+          () => testContext.mockFileOperations.deleteNormalFile(
+            fileMetadata: any(named: 'fileMetadata'),
+            isWeb: any(named: 'isWeb'),
+            getBox: any(named: 'getBox'),
+          ),
+        ).called(1);
+        verify(
+          () => testContext.mockFileOperations.deleteSecureFile(
+            fileMetadata: any(named: 'fileMetadata'),
+            isWeb: any(named: 'isWeb'),
+            secureStorage: any(named: 'secureStorage'),
+            getBox: any(named: 'getBox'),
+          ),
+        ).called(1);
         verify(() => testContext.mockNormalFilesBox.delete(key)).called(1);
         verify(() => testContext.mockSecureFilesBox.delete(key)).called(1);
       });
