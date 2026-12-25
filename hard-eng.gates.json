@@ -312,6 +312,7 @@
       "Package Analysis (PANA)"
     ],
     "ui_paths": ["example/lib/**"],
+    "ui_library": ["example/lib/core/widgets/**"],
     "ci_seconds": 600,
     "pre_push_seconds": 600,
     "delivery": [],
