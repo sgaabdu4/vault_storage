@@ -64,12 +64,15 @@ def run(
     output: Path,
 ) -> int:
     """Run in its own group so the cap stops every runner the tool started."""
+    from tool_setup import command_uv_env
+
     remaining = None if deadline is None else deadline - time.monotonic()
     with output.open("a") as log:
         try:
             return run_in_group(
                 command,
                 cwd=directory,
+                env=command_uv_env(command),
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 timeout=remaining,
@@ -130,11 +133,11 @@ def javascript(
     deadline: float | None,
     work: Path,
 ) -> Result:
-    from tool_setup import provision_batch
+    from tool_setup import package_spec, provision_batch
 
     tests = gate_command(group, "tests")
     remaining = 600 if deadline is None else max(deadline - time.monotonic(), 1)
-    provision_batch(["npm:@stryker-mutator/core@latest"], remaining)
+    provision_batch([package_spec("stryker")], remaining)
     report, config, output = work / "report.json", work / "stryker.json", work / "log"
     # Stryker reads each path as a minimatch glob; brackets wrap its metacharacters.
     literal = {name: GLOB.sub(r"[\g<0>]", name) for name in files}
@@ -489,7 +492,9 @@ def summary(name: str, tested: int, survivors: list[Survivor], directory: Path) 
 
 
 def targets(
-    root: Path, base: str, production: Callable[[Path, Group], set[Path]]
+    root: Path,
+    base: str,
+    production: Callable[[Path, Group], set[Path]],
 ) -> list[tuple[Group, dict[str, set[int]]]]:
     """Packages with a supported language, a tests gate and changed production lines."""
     command = ["git", "-c", "core.quotePath=false", "diff", "-U0", "--no-color"]

@@ -5,6 +5,8 @@ import re
 import shlex
 from pathlib import Path, PurePosixPath
 
+from project_files import keep, name_path
+
 ASSIGNING_SUFFIXES = (".yml", ".yaml", ".sh", ".bash", ".toml", ".json", ".mk")
 ASSIGNING_NAMES = {
     "Makefile",
@@ -19,9 +21,7 @@ ASSIGNING_NAMES = {
 
 def assigns_variables(name: str) -> bool:
     """A workflow, script or config file; prose and notes can name a variable without setting it."""
-    return (
-        name.endswith(ASSIGNING_SUFFIXES) or PurePosixPath(name).name in ASSIGNING_NAMES
-    )
+    return name.endswith(ASSIGNING_SUFFIXES) or name_path(name).name in ASSIGNING_NAMES
 
 
 JUDGED_TOOLS = {"ruff", "fallow", "gitleaks", "clippy", "cargo-clippy"}
@@ -125,11 +125,21 @@ def mentions(words: list[str]) -> bool:
     return False
 
 
+def manifest_scripts(directory: Path) -> dict[str, object]:
+    """The scripts in the package.json of a folder, which is read one time while a run keeps `manifests` open."""
+    from project_files import read_project_file
+
+    path = directory / "package.json"
+    manifest = keep("manifests", (str(path),), lambda: read_project_file(path))
+    scripts = manifest.get("scripts", {})
+    return scripts if isinstance(scripts, dict) else {}
+
+
 def expanded(command: list[str], directory: Path) -> list[str]:
     """A package script run as its words; a script with a `pre` or `post` script runs two commands, so it is refused."""
     if tool_name(command[0]) not in MANAGERS:
         return command
-    from project_setup import package_script_invocation, read_project_file
+    from project_setup import package_script_invocation
 
     try:
         words, where = package_script_invocation(command, directory)
@@ -145,7 +155,7 @@ def expanded(command: list[str], directory: Path) -> list[str]:
     name = (
         named[1] if named[0] in {"run", "run-script"} and len(named) > 1 else named[0]
     )
-    scripts = read_project_file(where / "package.json").get("scripts", {})
+    scripts = manifest_scripts(where)
     if mentions(words):
         if BREAK_OR_TAB.search(str(scripts.get(name, ""))):
             raise refusal(
@@ -271,3 +281,18 @@ def direct(command: list[str], directory: Path) -> list[str] | None:
     """The words from the judged tool on, or none when no judged tool runs."""
     found = launch(command, directory)
     return found[1] if found else None
+
+
+def scripted_tool(command: list[str], directory: Path) -> str | None:
+    """The pinned tool that Hard Eng itself starts for a package script; none for each form that the gate check or the tool setup does not turn into one, because a wrong name would let an unchanged gate record new findings."""
+    if tool_name(command[0]) not in MANAGERS:
+        return None
+    from tool_setup import managed_scanner_command
+
+    try:
+        words = direct(command, directory) or managed_scanner_command(
+            command, directory
+        )
+    except (OSError, TypeError, ValueError):
+        return None
+    return None if words == command else tool_name(words[0])

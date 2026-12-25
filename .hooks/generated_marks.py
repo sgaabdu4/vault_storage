@@ -1,14 +1,16 @@
 """The one owner of which files `linguist-generated` or `linguist-vendored` marks hide: an exact path with a folder, a fixed generator suffix, or a folder that is a byte copy of a judged package; never a catch-all."""
 
+import os
 import re
 import subprocess
 import sys
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, git_folder, is_ci_env, left_out
 
 GENERATED_KEYS = {"linguist-generated", "linguist-vendored"}
+ONE_COMMIT = "HARD_ENG_ONE_COMMIT"
 PROOFS: dict[tuple[Path, str], str | None] = {}
 SOURCES: dict[tuple[Path, str], str] = {}
 ON_DISK: dict[tuple[Path, str], bool] = {}
@@ -17,6 +19,7 @@ PUBSPECS: dict[Path, dict[str, bytes]] = {}
 MARKED_PACKAGES: dict[Path, dict[str, bool]] = {}
 MARKS: dict[tuple[Path, int, int, frozenset[str]], list[str]] = {}
 TOPS: dict[Path, Path] = {}
+AT_TOP: set[Path] = set()
 CLAIMED: dict[Path, tuple[list[str], set[str]]] = {}
 LISTED: dict[Path, tuple[frozenset[str], set[str]]] = {}
 LISTINGS: dict[Path, str] = {}
@@ -101,6 +104,8 @@ def repository_top(root: Path) -> Path:
             ),
             folder,
         )
+        if TOPS[root] == folder:
+            AT_TOP.add(root)
     return TOPS[root]
 
 
@@ -119,33 +124,145 @@ def reset() -> None:
     MARKED_PACKAGES.clear()
     MARKS.clear()
     TOPS.clear()
+    AT_TOP.clear()
     CLAIMED.clear()
     LISTINGS.clear()
     ASKED.clear()
 
 
 def listed_with_blobs(root: Path) -> list[str]:
-    """The tracked and unignored untracked paths, in one `ls-files -s` call whose blob ids the derived-copy proof reuses, so the proof asks Git for no second listing."""
+    """The tracked and unignored untracked paths, in one `ls-files -s` call whose blob ids the derived-copy proof reuses, so the proof asks Git for no second listing. Outside Hard Eng's pre-push snapshot and a CI job, whose checkouts are fresh, `--modified` tags each tracked file that differs from the index."""
+    top = repository_top(root)
+    one_commit = pre_push_snapshot(top) or is_ci_env()
+    compare = [] if one_commit else ["--modified"]
     listed = subprocess.check_output(
         [
             *GIT_LISTING,
             "ls-files",
+            "-v",
             "-s",
             "-z",
             "--cached",
             "--others",
+            *compare,
             "--exclude-standard",
+            *left_out(),
         ],
         cwd=root,
         text=True,
     )
-    top = repository_top(root)
     if root.resolve() == top:
         LISTINGS[top] = listed
         INDEXES.pop(top, None)
-    return sorted(
-        {entry.partition("\t")[2] or entry for entry in listed.split("\0")} - {""}
-    )
+    return sorted(listed_paths(listed))
+
+
+def pre_push_snapshot(top: Path) -> bool:
+    """Hard Eng's own pre-push snapshot, which names its folder in `ONE_COMMIT`: a fresh checkout of one commit whose tracked files equal the index, so the listing skips the work tree compare that would hash every racily clean file."""
+    return os.environ.get(ONE_COMMIT) == str(top)
+
+
+def listing_pairs(listed: str) -> list[tuple[str, str]]:
+    """The (stage facts, path) of each entry of a tagged `ls-files -v -s -z` listing, split in one pass; an untracked `? ` entry has no facts, and a path that holds a tab takes the slower split by entry."""
+    tokens = ("\0" + listed).replace("\0? ", "\0\0").replace("\t", "\0").split("\0")
+    if len(tokens) == 2 * listed.count("\0") + 2:
+        return list(zip(tokens[1::2], tokens[2::2], strict=False))
+    return [
+        ("", entry[2:]) if entry[:2] == "? " else (meta, path)
+        for entry in listed.split("\0")
+        if entry
+        for meta, _, path in [entry.partition("\t")]
+    ]
+
+
+def listed_paths(listed: str) -> set[str]:
+    return {path for _, path in listing_pairs(listed)} - {""}
+
+
+def clean_blobs(listed: str) -> dict[str, str]:
+    """Each tracked path whose working copy Git found equal to the index, with its blob id: a lone `H` entry at stage 0; a changed, assume-unchanged, skip-worktree or unmerged path is left out."""
+    entries = listing_pairs(listed)
+    changed = {path for meta, path in entries if meta[:2] != "H " or meta[-2:] != " 0"}
+    return {path: meta[9:-2] for meta, path in entries if path not in changed}
+
+
+def line_counts(root: Path, sized: list[tuple[Path, str]]) -> dict[str, int]:
+    """The physical line count of each file. A file that Git found equal to the index reuses the count stored for its blob id under the Git common folder; every other file is read. The store keeps only the blobs counted now. A CI job reads every file and saves nothing: its store starts empty, and a workflow step may edit tracked files."""
+    top = repository_top(root)
+    listed = LISTINGS.get(top) if root.resolve() == top else None
+    store = None
+    if listed is not None and not is_ci_env():
+        store = count_store(top)
+    blobs: dict[str, str] = {}
+    known: dict[str, str] = {}
+    if store and listed is not None:
+        blobs, known = clean_blobs(listed), stored_counts(store)
+    kept: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for path, name in sized:
+        blob = ""
+        try:
+            blob = blobs[name]
+            stored = kept[blob] if blob in kept else known[blob]
+        except KeyError:
+            stored = ""
+        if stored:
+            lines = int(stored)
+        else:
+            lines = len(path.read_bytes().splitlines())
+            stored = str(lines)
+        if blob:
+            kept[blob] = stored
+        counts[name] = lines
+    if store and kept != known:
+        write_counts(store, kept)
+    return counts
+
+
+def count_store(top: Path) -> Path | None:
+    """The line-count record under the Git common folder, which every work tree of the repository shares; None when the top holds no Git folder."""
+    try:
+        folder = git_folder(top)
+        common = folder / "commondir"
+        if common.is_file():
+            folder = folder / common.read_text().strip()
+    except (OSError, IndexError):
+        return None
+    return folder / "hard-eng" / "line-counts" if folder.is_dir() else None
+
+
+def stored_counts(store: Path) -> dict[str, str]:
+    """The `<blob id> <lines>` pairs of the store; nothing when it is missing, is not UTF-8, holds an odd number of words or any count that is not a whole number."""
+    try:
+        words = store.read_text().split()
+    except (OSError, ValueError):
+        return {}
+    counts = words[1::2]
+    if len(words) % 2 or not all(map(str.isdecimal, counts)):
+        return {}
+    return dict(zip(words[::2], counts))
+
+
+def write_counts(store: Path, counts: dict[str, str]) -> None:
+    part = store.with_name(f"{store.name}.{os.getpid()}")
+    try:
+        store.parent.mkdir(exist_ok=True)
+        part.write_text("".join(f"{blob} {lines}\n" for blob, lines in counts.items()))
+        part.replace(store)
+    except OSError:
+        part.unlink(missing_ok=True)
+
+
+def held_listing(root: Path) -> str | None:
+    """The `listed_with_blobs` output this run already holds when root is the repository top, else None."""
+    top = repository_top(root)
+    return LISTINGS.get(top) if root in AT_TOP else None
+
+
+def listing_names(root: Path) -> list[str]:
+    """The paths of `listed_with_blobs`, from the listing this run already holds when there is one."""
+    held = held_listing(root)
+    return listed_with_blobs(root) if held is None else sorted(listed_paths(held))
 
 
 def tracked_index(top: Path) -> dict[str, str]:
@@ -154,15 +271,15 @@ def tracked_index(top: Path) -> dict[str, str]:
         listed = LISTINGS.get(top)
         if listed is None:
             listed = subprocess.run(
-                [*GIT_LISTING, "ls-files", "-s", "-z"],
+                [*GIT_LISTING, "ls-files", "-s", "-z", *left_out()],
                 cwd=top,
                 capture_output=True,
                 check=False,
             ).stdout.decode(errors="replace")
         INDEXES[top] = {
-            path: meta.split()[1]
+            path: meta.split()[-2]
             for meta, _, path in (entry.partition("\t") for entry in listed.split("\0"))
-            if path
+            if path and not meta.startswith("? ")
         }
     return INDEXES[top]
 
@@ -213,7 +330,9 @@ def pubspec_texts(top: Path) -> dict[str, bytes]:
     return PUBSPECS[top]
 
 
-def marked_packages(top: Path, packages: set[str]) -> set[str]:
+def marked_packages(
+    top: Path, packages: set[str], temp_dir: str | None = None
+) -> set[str]:
     """Which of the package folders hold a file that a mark exempts: one `git check-attr` for every folder not asked about yet."""
     known = MARKED_PACKAGES.setdefault(top, {})
     fresh = sorted(packages - known.keys())
@@ -229,7 +348,7 @@ def marked_packages(top: Path, packages: set[str]) -> set[str]:
             for name in [
                 *(name for name in files if name in marked),
                 *(
-                    marked_by_git(top, fresh_files, GENERATED_KEYS)
+                    marked_by_git(top, fresh_files, GENERATED_KEYS, temp_dir=temp_dir)
                     if fresh_files
                     else ()
                 ),
@@ -240,7 +359,7 @@ def marked_packages(top: Path, packages: set[str]) -> set[str]:
     return {package for package in packages if known[package]}
 
 
-def claims(top: Path) -> tuple[list[str], set[str]]:
+def claims(top: Path, temp_dir: str | None = None) -> tuple[list[str], set[str]]:
     """The folders that marks of the root `.gitattributes` claim, and the package folders outside them that share a pubspec name with one: the only sources a proof can ask about."""
     if top not in CLAIMED:
         texts = pubspec_texts(top)
@@ -261,7 +380,7 @@ def claims(top: Path) -> tuple[list[str], set[str]]:
             if package_name(data.decode(errors="replace")) in names
             and not inside(path, folders)
         }
-        marked_packages(top, sources)
+        marked_packages(top, sources, temp_dir=temp_dir)
         CLAIMED[top] = (folders, sources)
     return CLAIMED[top]
 
@@ -284,7 +403,7 @@ def runtime_text(relative: str, data: bytes) -> bytes:
     return b"".join(kept).rstrip(b"\r\n") + b"\n"
 
 
-def derived_copy(top: Path, folder: str) -> str | None:
+def derived_copy(top: Path, folder: str, temp_dir: str | None = None) -> str | None:
     """None when the tracked files under the folder are byte copies of a tracked package of the same pubspec name that no mark exempts (a `pubspec.yaml` is compared without its `dev_dependencies`, and a `pubspec.lock` that the copy adds is pub's own output); otherwise what is wrong, naming the first file that differs. It reads the index, never the disk."""
     index = tracked_index(top)
     pubspecs = pubspec_texts(top)
@@ -293,7 +412,7 @@ def derived_copy(top: Path, folder: str) -> str | None:
     name = package_name(own.decode(errors="replace")) if own is not None else None
     if name is None:
         return "it holds no pubspec.yaml, so no package is its source"
-    folders, _ = claims(top)
+    folders, _ = claims(top, temp_dir=temp_dir)
     candidates = {
         PurePosixPath(path).parent.as_posix()
         for path, data in pubspecs.items()
@@ -301,7 +420,7 @@ def derived_copy(top: Path, folder: str) -> str | None:
         and not inside(path, folders)
         and package_name(data.decode(errors="replace")) == name
     }
-    sources = sorted(candidates - marked_packages(top, candidates))
+    sources = sorted(candidates - marked_packages(top, candidates, temp_dir=temp_dir))
     if not sources:
         return f"no unmarked tracked package is named {name}"
     first = ""
@@ -354,9 +473,9 @@ def same_file(top: Path, held: str, source: str, path: str) -> bool:
     ) == runtime_text(relative.as_posix(), original.read_bytes())
 
 
-def proven_copy(top: Path, folder: str) -> str | None:
+def proven_copy(top: Path, folder: str, temp_dir: str | None = None) -> str | None:
     if (top, folder) not in PROOFS:
-        PROOFS[top, folder] = derived_copy(top, folder)
+        PROOFS[top, folder] = derived_copy(top, folder, temp_dir=temp_dir)
     return PROOFS[top, folder]
 
 
@@ -408,7 +527,14 @@ def folder_of(pattern: str, name: str) -> str | None:
     return None
 
 
-def hidden_by_exact_marks(root: Path, name: str, keys: set[str]) -> bool:
+def hidden_by_exact_marks(
+    root: Path,
+    name: str,
+    keys: set[str],
+    temp_dir: str | None = None,
+    prove: bool = True,
+) -> bool:
+    """Whether a mark that names the file exactly, or a proven copy's folder, hides it; without `prove` a folder mark counts with no proof and no Git."""
     top = repository_top(root)
     full = PurePosixPath((root.resolve() / name).relative_to(top).as_posix())
     folder = full.parent
@@ -425,11 +551,14 @@ def hidden_by_exact_marks(root: Path, name: str, keys: set[str]) -> bool:
         kind = mark_kind(pattern)
         if kind is None or not regex(pattern).fullmatch(relative):
             continue
-        if kind != "folder":
+        if kind != "folder" or not prove:
             return True
         held = folder_of(pattern, relative)
         prefix = str(full)[: len(str(full)) - len(relative)]
-        if held is not None and proven_copy(top, prefix + held) is None:
+        if (
+            held is not None
+            and proven_copy(top, prefix + held, temp_dir=temp_dir) is None
+        ):
             return True
     return False
 
@@ -460,11 +589,13 @@ def copy_findings(root: Path) -> list[str]:
     return found
 
 
-def marked_by_git(root: Path, names: list[str], keys: set[str]) -> set[str]:
+def marked_by_git(
+    root: Path, names: list[str], keys: set[str], temp_dir: str | None = None
+) -> set[str]:
     import tempfile
 
     # A live stdin pipe deadlocked against git's per-path output on macOS (issue 375).
-    with tempfile.TemporaryFile() as paths:
+    with tempfile.TemporaryFile(dir=temp_dir) as paths:
         paths.write(("\0".join(names) + "\0").encode())
         paths.seek(0)
         listed = subprocess.run(
@@ -494,8 +625,21 @@ def marked_by_git(root: Path, names: list[str], keys: set[str]) -> set[str]:
     }
 
 
+RECORD = "hard-eng.debt.json"
+
+
+def record_skip(root: Path) -> set[str]:
+    """The debt record while it holds the record alone: its lines only repeat tool output, so HE-NO-SWITCH-OFF does not read it as source."""
+    from debt import holds_record_only
+
+    return {RECORD} if holds_record_only(root / RECORD) else set()
+
+
 def generated_sources(
-    root: Path, names: list[str], generated_only: bool = False
+    root: Path,
+    names: list[str],
+    generated_only: bool = False,
+    temp_dir: str | None = None,
 ) -> set[str]:
     if not names:
         return set()
@@ -503,7 +647,114 @@ def generated_sources(
     if listed.issuperset(names) and not generated_only:
         return generated.intersection(names)
     keys = {"linguist-generated"} if generated_only else GENERATED_KEYS
-    marked = marked_by_git(root, names, keys)
+    marked = marked_by_git(root, names, keys, temp_dir=temp_dir)
     if keys == GENERATED_KEYS and root.resolve() == repository_top(root):
         ASKED[root.resolve()] = (set(names), set(marked))
-    return {name for name in marked if hidden_by_exact_marks(root, name, keys)}
+    return {
+        name
+        for name in marked
+        if hidden_by_exact_marks(root, name, keys, temp_dir=temp_dir)
+    }
+
+
+type LocalizationOutput = tuple[PurePosixPath | None, str] | None
+
+
+def written_by_generator(
+    checkout: Path, name: str, mains: dict[Path, LocalizationOutput]
+) -> bool:
+    """A file that a tool of the project writes again; a link would let that tool write into the main checkout. `mains` holds each package's main gen-l10n file, read once."""
+    path = PurePosixPath(name)
+    if path.name.count(".") > 1 and not (
+        path.name.startswith(".env") and not path.name.endswith(GENERATOR_SUFFIXES)
+    ):
+        return True
+    return localization_output(checkout, name, mains) is not None
+
+
+def localization_output(
+    checkout: Path, name: str, mains: dict[Path, LocalizationOutput]
+) -> Path | None:
+    """The package folder whose gen-l10n writes `name`, else None."""
+    path = PurePosixPath(name)
+    for folder in path.parents:
+        package = checkout / folder
+        if (package / "l10n.yaml").is_file():
+            if package not in mains:
+                mains[package] = main_localization_file(package)
+            main = mains[package]
+            if main is None:
+                return None
+            output, file = main
+            written = _gen_l10n_writes(output, file, path.relative_to(folder))
+            return package if written else None
+    return None
+
+
+def _gen_l10n_writes(
+    output: PurePosixPath | None, file: str, relative: PurePosixPath
+) -> bool:
+    stem, _, extension = file.partition(".")
+    # gen-l10n writes `<stem>_<language>.<extension>` only for each bare language code.
+    pat = rf"{re.escape(stem)}_[a-z]{{2,3}}\.{re.escape(extension)}"
+    return output in (None, relative.parent) and (
+        relative.name == file or re.fullmatch(pat, relative.name) is not None
+    )
+
+
+def default_localization_output(checkout: Path, name: str) -> bool:
+    """A file that `flutter gen-l10n` writes with its defaults in a package that has no l10n.yaml and whose pubspec sets `flutter.generate` to true: Flutter 3.50.2 writes `lib/l10n/app_localizations.dart` and a file for each language there. A python3 without PyYAML cannot read the pubspec, so those names count as written (True), as in `main_localization_file`."""
+    from dart_boundaries import localization_file
+
+    main = localization_file({})
+    path = PurePosixPath(name)
+    if main is None or len(path.parents) < len(main.parts):
+        return False
+    package = path.parents[len(main.parts) - 1]
+    if not _gen_l10n_writes(main.parent, main.name, path.relative_to(package)):
+        return False
+    nearest = next(
+        (f for f in path.parents if (checkout / f / "pubspec.yaml").is_file()), None
+    )
+    if nearest != package or (checkout / package / "l10n.yaml").exists():
+        return False
+    try:
+        import yaml
+    except ImportError:
+        return True
+    try:
+        manifest = yaml.safe_load((checkout / package / "pubspec.yaml").read_text())
+    except yaml.YAMLError:
+        return False
+    flutter = manifest.get("flutter") if isinstance(manifest, dict) else None
+    return isinstance(flutter, dict) and flutter.get("generate") is True
+
+
+def main_localization_file(package: Path) -> LocalizationOutput:
+    """The output folder and main file of gen-l10n; a python3 without PyYAML cannot read l10n.yaml, so the default name stands in any folder (None)."""
+    from dart_boundaries import localization_file, localization_main
+
+    try:
+        main = localization_main(package)
+    except ImportError:
+        default = localization_file({})
+        return None if default is None else (None, default.name)
+    return None if main is None else (main.parent, main.name)
+
+
+GENERATED_FILES_NOTE = (
+    "Generated Dart files are missing in this checkout. Run the code generation of "
+    "this package, then run the check again. Give the gate that runs it the role "
+    "`generated` in hard-eng.gates.json: a new checkout then runs it one time before "
+    "this gate.\n"
+)
+
+
+def generated_files_note(command: list[str], code: int, output: str) -> str:
+    """The step to take when a failed Dart analysis reports generated files that do not exist."""
+    analysis = command[:2] in (["dart", "analyze"], ["flutter", "analyze"])
+    return (
+        GENERATED_FILES_NOTE
+        if code and analysis and "uri_has_not_been_generated" in output
+        else ""
+    )

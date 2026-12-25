@@ -1,0 +1,611 @@
+rules:
+  - id: send-limit-code-scheduled-js
+    languages:
+      - javascript
+      - typescript
+    severity: ERROR
+    options:
+      go_deeper_stmt: false
+    paths:
+      exclude:
+        &excluded [
+          ".agents/",
+          "test/",
+          "tests/",
+          "dist/",
+          "integration_test/",
+          "test_driver/",
+          "__tests__/",
+          "*Tests/",
+          "test_*.py",
+          "*_test.py",
+          "conftest.py",
+          "*.test.*",
+          "*.spec.*",
+          "*_test.dart",
+          "*Tests.swift",
+        ]
+    message: "HE-SEND-LIMIT: Read a stored send count before sending, or use a stable event ID."
+    patterns:
+      - pattern: $MSG.createEmail(...)
+      - pattern-either:
+          - patterns:
+              - pattern-inside: 'import { ..., Messaging, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-inside: 'import { ..., ID, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern: $MSG.createEmail(ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'import { ..., Messaging, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-inside: 'import { ..., ID as $ID, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern: $MSG.createEmail($ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'import { ..., Messaging as $MESSAGING_TYPE, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new $MESSAGING_TYPE(...);
+
+                      ..."
+                  - pattern: (new $MESSAGING_TYPE(...)).createEmail(...)
+              - pattern-inside: 'import { ..., ID, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern: $MSG.createEmail(ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'import { ..., Messaging as $MESSAGING_TYPE, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new $MESSAGING_TYPE(...);
+
+                      ..."
+                  - pattern: (new $MESSAGING_TYPE(...)).createEmail(...)
+              - pattern-inside: 'import { ..., ID as $ID, ... } from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern: $MSG.createEmail($ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'import * as $SDK from "=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/";
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new $SDK.Messaging(...);
+
+                      ..."
+                  - pattern: (new $SDK.Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail($SDK.ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $SDK.ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $SDK.ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'const $SDK = require("=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/");
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new $SDK.Messaging(...);
+
+                      ..."
+                  - pattern: (new $SDK.Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail($SDK.ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $SDK.ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $SDK.ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'const { ..., Messaging, ..., ID, ... } = require("=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/");
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail(ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'const { ..., ID, ..., Messaging, ... } = require("=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/");
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail(ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'const { ..., Messaging, ..., ID: $ID, ... } = require("=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/");
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail($ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+          - patterns:
+              - pattern-inside: 'const { ..., ID: $ID, ..., Messaging, ... } = require("=~/(^|[:\/])(node-appwrite|appwrite)(@[^?#]+)?$/");
+
+                  ...'
+              - pattern-either:
+                  - pattern-inside: "const $MSG = new Messaging(...);
+
+                      ..."
+                  - pattern: (new Messaging(...)).createEmail(...)
+              - pattern-either:
+                  - pattern: $MSG.createEmail($ID.unique(), ...)
+                  - pattern: "$MSG.createEmail({..., messageId: $ID.unique(), ...})"
+                  - patterns:
+                      - pattern-inside: "const $NEWID = $ID.unique();
+
+                          ..."
+                      - pattern-either:
+                          - pattern: $MSG.createEmail($NEWID, ...)
+                          - pattern: "$MSG.createEmail({..., messageId: $NEWID, ...})"
+                          - patterns:
+                              - pattern: $MSG.createEmail({..., $NEWID, ...})
+                              - metavariable-regex:
+                                  metavariable: $NEWID
+                                  regex: ^messageId$
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: Deno.cron($TITLE, $SCHEDULE, $HANDLER)
+                  - pattern-inside: Deno.cron($TITLE, $SCHEDULE, $OPTIONS, $HANDLER)
+                  - pattern-inside: addEventListener("scheduled", $HANDLER)
+                  - pattern-inside: addEventListener("queue", $HANDLER)
+                  - pattern-inside: self.addEventListener("scheduled", $HANDLER)
+                  - pattern-inside: self.addEventListener("queue", $HANDLER)
+              - metavariable-pattern:
+                  metavariable: $HANDLER
+                  pattern-either:
+                    - pattern: async (...) => { ... }
+                    - pattern: (...) => { ... }
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: "async function $HANDLER(...) { ... }
+
+                      ...
+
+                      Deno.cron($TITLE, $SCHEDULE, $HANDLER);"
+                  - pattern-inside: "Deno.cron($TITLE, $SCHEDULE, $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }"
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: "async function $HANDLER(...) { ... }
+
+                      ...
+
+                      Deno.cron($TITLE, $SCHEDULE, $OPTIONS, $HANDLER);"
+                  - pattern-inside: "Deno.cron($TITLE, $SCHEDULE, $OPTIONS, $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }"
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'async function $HANDLER(...) { ... }
+
+                      ...
+
+                      addEventListener("scheduled", $HANDLER);'
+                  - pattern-inside: 'addEventListener("scheduled", $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'async function $HANDLER(...) { ... }
+
+                      ...
+
+                      addEventListener("queue", $HANDLER);'
+                  - pattern-inside: 'addEventListener("queue", $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'async function $HANDLER(...) { ... }
+
+                      ...
+
+                      self.addEventListener("scheduled", $HANDLER);'
+                  - pattern-inside: 'self.addEventListener("scheduled", $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: async function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'async function $HANDLER(...) { ... }
+
+                      ...
+
+                      self.addEventListener("queue", $HANDLER);'
+                  - pattern-inside: 'self.addEventListener("queue", $HANDLER);
+
+                      ...
+
+                      async function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: "function $HANDLER(...) { ... }
+
+                      ...
+
+                      Deno.cron($TITLE, $SCHEDULE, $HANDLER);"
+                  - pattern-inside: "Deno.cron($TITLE, $SCHEDULE, $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }"
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: "function $HANDLER(...) { ... }
+
+                      ...
+
+                      Deno.cron($TITLE, $SCHEDULE, $OPTIONS, $HANDLER);"
+                  - pattern-inside: "Deno.cron($TITLE, $SCHEDULE, $OPTIONS, $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }"
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'function $HANDLER(...) { ... }
+
+                      ...
+
+                      addEventListener("scheduled", $HANDLER);'
+                  - pattern-inside: 'addEventListener("scheduled", $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'function $HANDLER(...) { ... }
+
+                      ...
+
+                      addEventListener("queue", $HANDLER);'
+                  - pattern-inside: 'addEventListener("queue", $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'function $HANDLER(...) { ... }
+
+                      ...
+
+                      self.addEventListener("scheduled", $HANDLER);'
+                  - pattern-inside: 'self.addEventListener("scheduled", $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-inside: function $HANDLER(...) { ... }
+              - pattern-either:
+                  - pattern-inside: 'function $HANDLER(...) { ... }
+
+                      ...
+
+                      self.addEventListener("queue", $HANDLER);'
+                  - pattern-inside: 'self.addEventListener("queue", $HANDLER);
+
+                      ...
+
+                      function $HANDLER(...) { ... }'
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: export default {..., async $METHOD(...) { ... }, ...};
+                  - pattern-inside: "const $WORKER = {..., async $METHOD(...) { ... }, ...};
+
+                      ...
+
+                      export default $WORKER;"
+                  - pattern-inside: export default {..., async $METHOD(...) { ... }, ...} satisfies ExportedHandler<$ENV>;
+                  - pattern-inside: "const $WORKER = {..., async $METHOD(...) { ... }, ...} satisfies ExportedHandler<$ENV>;
+
+                      ...
+
+                      export default $WORKER;"
+              - pattern-inside: async $METHOD(...) { ... }
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: export default {..., $METHOD(...) { ... }, ...};
+                  - pattern-inside: "const $WORKER = {..., $METHOD(...) { ... }, ...};
+
+                      ...
+
+                      export default $WORKER;"
+                  - pattern-inside: export default {..., $METHOD(...) { ... }, ...} satisfies ExportedHandler<$ENV>;
+                  - pattern-inside: "const $WORKER = {..., $METHOD(...) { ... }, ...} satisfies ExportedHandler<$ENV>;
+
+                      ...
+
+                      export default $WORKER;"
+              - pattern-inside: $METHOD(...) { ... }
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: "export default {..., $METHOD: async (...) => { ... }, ...};"
+                  - pattern-inside: "const $WORKER = {..., $METHOD: async (...) => { ... }, ...};
+
+                      ...
+
+                      export default $WORKER;"
+                  - pattern-inside: "export default {..., $METHOD: async (...) => { ... }, ...} satisfies ExportedHandler<$ENV>;"
+                  - pattern-inside: "const $WORKER = {..., $METHOD: async (...) => { ... }, ...} satisfies ExportedHandler<$ENV>;
+
+                      ...
+
+                      export default $WORKER;"
+              - pattern-inside: async (...) => { ... }
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: "export default {..., $METHOD: (...) => { ... }, ...};"
+                  - pattern-inside: "const $WORKER = {..., $METHOD: (...) => { ... }, ...};
+
+                      ...
+
+                      export default $WORKER;"
+                  - pattern-inside: "export default {..., $METHOD: (...) => { ... }, ...} satisfies ExportedHandler<$ENV>;"
+                  - pattern-inside: "const $WORKER = {..., $METHOD: (...) => { ... }, ...} satisfies ExportedHandler<$ENV>;
+
+                      ...
+
+                      export default $WORKER;"
+              - pattern-inside: (...) => { ... }
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+          - patterns:
+              - pattern-inside: async function $RUN(...) { ... }
+              - pattern-either:
+                  - pattern-inside: "async function $RUN(...) { ... }
+
+                      ...
+
+                      export default {..., $METHOD($INPUT, $BINDINGS, $CTX, ...) { ... $CTX.waitUntil($RUN(...)); ... }, ...};"
+                  - pattern-inside: "async function $RUN(...) { ... }
+
+                      ...
+
+                      const $WORKER = {..., $METHOD($INPUT, $BINDINGS, $CTX, ...) { ... $CTX.waitUntil($RUN(...)); ... }, ...};
+
+                      ...
+
+                      export default $WORKER;"
+                  - pattern-inside: "async function $RUN(...) { ... }
+
+                      ...
+
+                      export default {..., $METHOD($INPUT, $BINDINGS, $CTX, ...) { ... $CTX.waitUntil($RUN(...)); ... }, ...} satisfies ExportedHandler<$ENV>;"
+                  - pattern-inside: "async function $RUN(...) { ... }
+
+                      ...
+
+                      const $WORKER = {..., $METHOD($INPUT, $BINDINGS, $CTX, ...) { ... $CTX.waitUntil($RUN(...)); ... }, ...} satisfies ExportedHandler<$ENV>;
+
+                      ...
+
+                      export default $WORKER;"
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+          - patterns:
+              - pattern-inside: export default class extends WorkerEntrypoint { ... async $METHOD(...) { ... } ... }
+              - pattern-inside: async $METHOD(...) { ... }
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(scheduled|queue)$
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) return;
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) return $VALUE;
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) throw $ERROR;
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) continue;
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) { ... return; }
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) { ... return $VALUE; }
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) { ... throw $ERROR; }
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside: "if (<... await $GUARD(...) ...>) { ... continue; }
+
+          ...
+
+          <... $MSG.createEmail(...) ...>;"
+      - pattern-not-inside:
+          patterns:
+            - pattern-either:
+                - pattern: if (!(await $GUARD(...))) { $...THEN }
+                - pattern: if (await $GUARD(...)) { $...THEN }
+            - focus-metavariable: $...THEN

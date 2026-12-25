@@ -2,25 +2,39 @@
 
 import re
 import subprocess
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath
 
-from gate_config import (
-    ALL_ZERO_OBJECT_ID,
-    SOURCE_FILE,
-    TEST_FOLDERS,
-    changed_files,
-    repository_files,
+from gate_config import SOURCE_FILE, TEST_FOLDERS, changed_files, regular_files
+from generated_marks import listed_with_blobs
+from plan_parent import (
+    PlanFaults,
+    carried_by_steps,
+    design_notice,
+    draft_errors,
+    each_stage,
+    fault_entries,
+    judged_plans,
+    names_seen,
+    read_plan,
+    scope_problem,
+    split_outside_code,
 )
-from project_files import GIT_LISTING, keep
+from project_files import GIT_LISTING, KEPT, NIGHTLY_UNCONFIGURED, keep, left_out
 
 BACKTICKED_TEXT = re.compile(r"`([^`]+)`")
 SMALL_SIZE = "Size: small ("
+PLANNING_PASS = (
+    "Hard Eng: planning checks passed — ready for build within the authorized scope."
+)
 QUICK_PASS = (
     "Hard Eng: quick checks passed; the full check runs the tests and the other gates."
 )
-LABEL_FILLER = str.maketrans("", "", "_+/ ")
+NO_GATES = "Hard Eng: 0 gates ran"
+STATIC_PASS = (
+    "Hard Eng: static checks passed; the quick check runs format, lint and types, "
+    "and the full check runs the tests."
+)
 NOT_APPLICABLE_PROOF = re.compile(r"\bN/A — \S")
 NOT_APPLICABLE_WORD = re.compile(r"(?i)\bN/A\b")
 TITLE_LINE = re.compile(r"(?m)^# \S.+$")
@@ -28,7 +42,7 @@ DOCUMENT_TITLE = re.compile(r"(?m)^# \S[^\n]*$")
 SURFACE_FIELD = re.compile(r"(?m)^Surface:")
 UX_REFERENCE = ".agents/skills/he-plan/references/ux.md"
 NOT_APPLICABLE_WITH_TEXT = re.compile(r"N/A — \S.+")
-TEST_FILE_SUFFIX = re.compile(r"\.(?:test|spec)\.")
+TEST_FILE_SUFFIX = re.compile(r"\.(?:test|spec)\.|_test\.(?:py|dart|[mc]?[jt]sx?)$")
 NOT_APPLICABLE_REASON_SEPARATOR = re.compile(r"\s+—\s+\S")
 SECTION_HEADING = re.compile(r"(?m)^## +([^\n]+)\n")
 DOCUMENT_SECTION = re.compile(r"(?m)^##[ \t]+([^\n]+)\n")
@@ -37,7 +51,7 @@ SURFACE_VALUE = re.compile(r"(Existing|New|Mock) — \S.+")
 TEST_REFERENCE = re.compile(r"`([^`\s]+?)::(?:[^`\n]*::)?([^`\n]+)`")
 DECISION_SECTION = re.compile(r"(?ms)^## Decision\n(.*?)(?=^## |\Z)")
 NONE_VALUE = re.compile(r"(?i:none)(?:[.;:](?:\s.*)?|\s+[—–-]\s.*)?")
-DELIVERY_TARGET_FIELD = re.compile(r"(?im)^\s*(?:[-*+]\s+)?Delivery target:")
+DELIVERY_TARGET_FIELD = re.compile(r"(?im)^\s*(?:[-*+]\s+)?Delivery target\b")
 CHECKBOX_LABEL = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)])\s+\[([^]\n]*)\](?:\s|$)")
 CHECKBOX_REST = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)])\s+\[[^]\n]*\](.*)$")
 PLACEHOLDER_STATUS = re.compile(
@@ -73,26 +87,19 @@ def is_plan_path(path: Path) -> bool:
 CAPTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".mp4", ".mov", ".webm"}
 
 
-def plan_files(root: Path) -> list[Path]:
-    return list(keep("listings", ("plan_files", str(root)), lambda: _plan_files(root)))
+def plan_files(root: Path, env: dict[str, str] | None = None) -> list[Path]:
+    key = ("plan_files", str(root))
+    return list(keep("listings", key, lambda: _plan_files(root, env)))
 
 
-def _plan_files(root: Path) -> list[Path]:
-    names = subprocess.check_output(
-        [
-            *GIT_LISTING,
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(icase)plan.md",
-            ":(icase,glob)features/**/plan.md",
-        ],
-        cwd=root,
-        text=True,
-    )
+def _plan_files(root: Path, env: dict[str, str] | None) -> list[Path]:
+    listing = ("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--")
+    places = (":(icase)plan.md", ":(icase,glob)features/**/plan.md", *left_out())
+    if env is None:
+        command = [*GIT_LISTING, *listing, *places]
+        names = subprocess.check_output(command, cwd=root, text=True)
+    else:
+        names = _git_output(root, *GIT_LISTING[1:], *listing, *places, env=env)
     return [
         root / name
         for name in sorted(set(names.split("\0")) - {""})
@@ -102,8 +109,9 @@ def _plan_files(root: Path) -> list[Path]:
     ]
 
 
-def plan_folders(root: Path) -> set[Path]:
-    return {path.parent.relative_to(root) for path in plan_files(root)} - {Path(".")}
+def plan_folders(root: Path, head: str = "HEAD") -> set[Path]:
+    plans = judged_plans(root, head)
+    return {path.parent.relative_to(root) for path in plans} - {Path(".")}
 
 
 def is_plan_capture(name: str, folders: set[Path]) -> bool:
@@ -129,21 +137,36 @@ def is_documentation(path: Path, owner_language: str | None = None) -> bool:
 
 
 def report_stage(
-    failed: bool, stage: str | None, gates: list[str], quick: bool = False
+    failed: bool,
+    stage: str | None,
+    gates: list[str],
+    quick: bool = False,
+    static: bool = False,
+    ran: int = 1,
+    others: tuple[list[str], list[str], list[str], list[str], bool] | None = None,
 ) -> None:
+    from gate_schedule import CI_LEAVES
+    from gate_times import STOP_LOOK
+
+    owed = CI_LEAVES.owed if CI_LEAVES.is_set() else ()
     if failed:
-        where = f" in {', '.join(sorted(gates))}" if gates else ""
+        from run_recap import recap
+
+        where = recap(gates, others)
         print(f"Hard Eng: verification failed{where}; the next stage is blocked.")
+        return
+    if STOP_LOOK == ["passed"]:
+        print(f"Hard Eng: gates run in this look: {ran}; plan stage: {stage}.")
+    elif ran == 0:
+        print(f"{NO_GATES}; no gate verified this change.")
     elif stage == "Ready":
-        print(
-            "Hard Eng: planning checks passed — ready for build within the authorized scope."
-        )
-    elif stage == "Complete" and quick:
-        print(QUICK_PASS)
-    elif stage == "Complete":
-        print(
-            "Hard Eng: build checks passed — ready for ship; remote delivery is not verified by this check."
-        )
+        print(PLANNING_PASS)
+    elif stage == "Complete" and not owed:
+        from plan_runs import complete_line
+
+        print(STATIC_PASS if static else QUICK_PASS if quick else complete_line())
+    if owed:
+        print(f"Hard Eng: no gate failed here; owed to CI: {', '.join(owed)}.")
 
 
 def field(content: str, name: str) -> str:
@@ -170,11 +193,24 @@ def plan_status(content: str) -> str | None:
         return None
 
 
+def _collect(errors: list[str], check: Callable[[], object], prefix: str = "") -> None:
+    try:
+        check()
+    except ValueError as error:
+        errors.extend(prefix + entry for entry in fault_entries(error))
+
+
 def proof(content: str, allowed: set[str]) -> None:
-    result = field(content, "Result")
-    if result not in allowed:
-        raise ValueError(f"plan Result {result!r} must be one of {sorted(allowed)}")
-    evidence_field(content, "Evidence")
+    errors: list[str] = []
+    try:
+        result = field(content, "Result")
+        if result not in allowed:
+            errors.append(f"plan Result {result!r} must be one of {sorted(allowed)}")
+    except ValueError as error:
+        errors.extend(fault_entries(error))
+    _collect(errors, lambda: evidence_field(content, "Evidence"))
+    if errors:
+        raise PlanFaults(errors, separator="; ")
 
 
 def evidence_field(content: str, name: str) -> str:
@@ -186,29 +222,50 @@ def evidence_field(content: str, name: str) -> str:
     return value
 
 
-def plan_sections(content: str, *, allow_placeholders: bool = False) -> dict[str, str]:
+def _answers(line: str, marker: re.Match[str]) -> bool:
+    after = line[marker.end() :].lstrip("`*_")
+    if NOT_APPLICABLE_REASON_SEPARATOR.match(after):
+        return False
+    head = line[: marker.start()].rstrip(" `*_")
+    if not (bare := head.lstrip(" -*+")) or head.endswith((":", ";", "|", "→", "->")):
+        return True
+    return bare[0] + bare[-1] == "[]" or after.strip(" `*_") in {"", ".", "!", "?"}
+
+
+def _parse_sections(
+    content: str, *, allow_placeholders: bool = False
+) -> tuple[dict[str, str], list[str]]:
+    errors: list[str] = []
     if not allow_placeholders and PLACEHOLDERS.search(content):
-        raise ValueError("plan contains unfilled template placeholders")
+        errors.append("plan contains unfilled template placeholders")
     if not TITLE_LINE.search(content):
-        raise ValueError("plan needs a title")
-    parts = SECTION_HEADING.split(content + "\n")
+        errors.append("plan needs a title")
+    parts = split_outside_code(SECTION_HEADING, content + "\n")
     headings = [heading.strip() for heading in parts[1::2]]
     sections = dict(zip(headings, parts[2::2]))
     for heading in SECTIONS:
         if headings.count(heading) != 1 or not sections[heading].strip():
-            raise ValueError(f"plan needs one filled '## {heading}' section")
+            errors.append(f"plan needs one filled '## {heading}' section")
     bare = [
         f"line {number}: {line.strip()[:60]}"
         for number, line in enumerate(content.splitlines(), 1)
         if any(
             not NOT_APPLICABLE_REASON_SEPARATOR.match(line[marker.end() :])
+            and _answers(line, marker)
             for marker in NOT_APPLICABLE_WORD.finditer(line)
         )
     ]
     if bare:
-        raise ValueError(
+        errors.append(
             f"plan N/A needs an inline reason: N/A — reason; {'; '.join(bare)}; add the reason after each N/A"
         )
+    return sections, errors
+
+
+def plan_sections(content: str, *, allow_placeholders: bool = False) -> dict[str, str]:
+    sections, errors = _parse_sections(content, allow_placeholders=allow_placeholders)
+    if errors:
+        raise PlanFaults(errors, separator="; ")
     return sections
 
 
@@ -281,97 +338,6 @@ def split_rule_line(line: str) -> tuple[str, str, str, str]:
     return label, verdict, text, problem if dash else "needs a dash after the verdict"
 
 
-def ux_rules(content: str) -> None:
-    """Each Usability rule gets one Pass, Fail or N/A line; a Fail cannot be a Passed record."""
-    if NOT_APPLICABLE_WITH_REASON.fullmatch(content.strip()):
-        return
-    labels = f"\n{content}".count("\nRules:")
-    if labels != 1:
-        raise ValueError(
-            f"UX Rules is missing; judge the inspected image against each Usability rule of {UX_REFERENCE} and add one line per rule; the field is a line that starts with `Rules:`"
-            if not labels
-            else f"plan needs one 'Rules:' field, found {labels}"
-        )
-    rules = dict(usability_rules())
-    given: dict[str, list[tuple[str, str]]] = {}
-    bad = []
-    for line in rule_lines(content):
-        label, verdict, text, problem = split_rule_line(line)
-        if problem:
-            bad.append(f"{label or line[:40]} {problem}")
-        given.setdefault(label, []).append((verdict, text))
-    wrong = [
-        f"{reason}: {', '.join(names)}"
-        for reason, names in (
-            ("not a rule", [label for label in given if label not in rules]),
-            ("no line", [label for label in rules if label not in given]),
-            ("two lines", [label for label, lines in given.items() if len(lines) > 1]),
-            ("bad line", bad),
-        )
-        if names
-    ]
-    if wrong:
-        raise ValueError(
-            "UX Rules needs one `- <rule>: Pass|Fail|N/A — text` line for each Usability rule; "
-            + "; ".join(wrong)
-            + f"; add a line for each rule of {UX_REFERENCE}"
-            + (
-                "; the rule lines stand in one block below `Rules:` with no empty line between them"
-                if any(w.startswith("no line") for w in wrong)
-                else ""
-            )
-        )
-    for label, ((verdict, text),) in given.items():
-        if verdict == "Fail":
-            raise ValueError(
-                f"UX Rules: {label} is Fail; fix the design, inspect it again and judge it again before it is shown"
-            )
-        if verdict == "Pass" and (absent := uncounted(text, rules[label])):
-            example = ", ".join(f"3 {unit}" for unit in rules[label])
-            raise ValueError(
-                f"UX Rules: {label} needs a number before the word {', '.join(absent)}; write the line like `- {label}: Pass — {example}`"
-            )
-
-
-def uncounted(text: str, units: list[str]) -> list[str]:
-    """The unit words that have no number directly before them in the Pass text."""
-    words = [word.strip(",.;:()") for word in text.lower().split()]
-    return [
-        unit
-        for unit in units
-        if not any(
-            word in {unit, unit.removesuffix("s")} and words[n - 1].isdigit()
-            for n, word in enumerate(words)
-            if n
-        )
-    ]
-
-
-def judged_rules(content: str, age: Callable[[], bool] | None) -> None:
-    """A Complete plan untouched since the last Hard Eng update may predate the Rules field."""
-    try:
-        ux_rules(content)
-    except ValueError:
-        if "\nRules:" in f"\n{content}" or age is None or age():
-            raise
-
-
-def judged_plan_controls(
-    content: str, plan: Path | None, age: Callable[[], bool] | None
-) -> None:
-    """A plain `Controls: None — reason` line needs no part checks, so the Stop path loads no new module for it."""
-    lines = [x for x in content.splitlines() if x.startswith("Controls:")]
-    if (
-        len(lines) == 1
-        and lines[0].startswith("Controls: None — ")
-        and lines[0][17:18].strip()
-    ):
-        return
-    from plan_controls import judged_controls, plan_root
-
-    judged_controls(content, plan and plan_root(plan), age)
-
-
 def ux_proof(
     content: str,
     *,
@@ -379,42 +345,10 @@ def ux_proof(
     age: Callable[[], bool] | None = None,
     plan: Path | None = None,
 ) -> None:
-    if NOT_APPLICABLE_WITH_REASON.fullmatch(content.strip()):
-        return
-    proof(content, {"Passed"})
-    image = r"!\[[^\]\n]*\]\((\S[^)\n]*)\)"
-    if not re.search(image, content):
-        raise ValueError(
-            "UX evidence needs a Markdown image reference to the rendered proposal"
-        )
-    if legacy and not SURFACE_FIELD.search(content):
-        return
-    surface = field(content, "Surface")
-    if not SURFACE_VALUE.fullmatch(surface):
-        raise ValueError(
-            "UX Surface needs Existing, New or Mock — actual screen or design-system owner"
-        )
-    before = field(content, "Before")
-    baseline = re.fullmatch(image, before)
-    if baseline is None and not (
-        surface.startswith(("New — ", "Mock — "))
-        and NOT_APPLICABLE_WITH_TEXT.fullmatch(before)
-    ):
-        raise ValueError(
-            "UX Before needs the actual baseline image; only a new app or design-system mock may explain its absence"
-        )
-    proposed = re.fullmatch(image, field(content, "Proposed"))
-    if proposed is None:
-        raise ValueError("UX Proposed needs a Markdown image of the rendered proposal")
-    if baseline and baseline[1] == proposed[1]:
-        raise ValueError(
-            "A visible UX change needs distinct before and proposed image references"
-        )
-    for name in ("Capture", "Review"):
-        evidence_field(content, name)
-    if not legacy:
-        judged_plan_controls(content, plan, age)
-        judged_rules(content, age)
+    from plan_runs import ux_proof_errors
+
+    if errors := ux_proof_errors(content, legacy=legacy, age=age, plan=plan):
+        raise PlanFaults(errors, separator="; ")
 
 
 def readiness_errors(
@@ -427,18 +361,21 @@ def readiness_errors(
 ) -> list[str]:
     errors = []
     for name in ("Baseline + execution", "ux_reference"):
+        if not sections.get(name, "").strip():
+            continue
         try:
             if name == "Baseline + execution":
                 proof(sections[name], {"Passed"})
             else:
                 ux_proof(sections[name], legacy=legacy, age=age, plan=plan)
         except ValueError as error:
-            errors.append(f"{name}: {error}")
+            errors.extend(f"{name}: {entry}" for entry in fault_entries(error))
     from plan_coverage import coverage_errors
     from plan_runs import run_errors
 
-    errors += run_errors(sections["Verification"], status, legacy, age)
-    return errors + coverage_errors(sections, legacy, age)
+    if sections.get("Verification", "").strip():
+        errors += run_errors(sections["Verification"], status, legacy, age)
+    return errors + coverage_errors(sections, legacy, age, plan)
 
 
 def no_blockers(text: str) -> bool:
@@ -449,109 +386,101 @@ def no_blockers(text: str) -> bool:
 def draft_handoff(sections: dict[str, str]) -> tuple[str | None, str | None, list[str]]:
     """Validate the declared Draft pause without treating it as authorization."""
     decisions = sections["Decisions + authorization"]
-    errors = []
-    try:
-        handoff = field(decisions, "Handoff")
-        blockers = field(decisions, "Blockers")
-    except ValueError as error:
-        return None, None, [str(error)]
-    question = not no_blockers(blockers) and PLACEHOLDERS.search(blockers) is None
-    if handoff not in HANDOFFS:
+    found: dict[str, str] = {}
+    errors: list[str] = []
+    for name in ("Handoff", "Blockers"):
+        _collect(errors, lambda n=name: found.__setitem__(n, field(decisions, n)))
+    handoff, blockers = found.get("Handoff"), found.get("Blockers")
+    if handoff is not None and handoff not in HANDOFFS:
         errors.append("Handoff must be Clarification or Approval")
-    elif handoff == "Clarification" and not question:
-        errors.append("Clarification needs concrete Blockers")
-    elif handoff == "Approval" and not no_blockers(blockers) and not question:
-        errors.append("Approval Blockers must be None or a concrete decision")
+    elif handoff is not None and blockers is not None:
+        question = not no_blockers(blockers) and PLACEHOLDERS.search(blockers) is None
+        if handoff == "Clarification" and not question:
+            errors.append("Clarification needs concrete Blockers")
+        elif handoff == "Approval" and not no_blockers(blockers) and not question:
+            errors.append("Approval Blockers must be None or a concrete decision")
     return handoff, blockers, errors
 
 
-def _draft_errors(content: str) -> tuple[list[str], bool]:
-    """What stops a Draft plan, and whether that leaves it unfinished."""
-    try:
-        sections = plan_sections(content, allow_placeholders=True)
-        handoff, blockers, errors = draft_handoff(sections)
-        if handoff == "Approval":
-            try:
-                plan_sections(content)
-            except ValueError as error:
-                errors.append(str(error))
-            errors.extend(readiness_errors(sections))
-        if not errors and handoff == "Clarification":
-            return [f"waiting for: {blockers}"], False
-        if errors:
-            return errors, True
-        errors = ["approval handoff prepared; authorization remains outside this plan"]
-        if blockers and not no_blockers(blockers):
-            errors.append(f"decisions to resolve: {blockers}")
-        return errors, False
-    except ValueError as error:
-        return [str(error)], True
-
-
-def planning_feedback(root: Path, changed: set[str]) -> tuple[str, bool]:
-    paths = plan_files(root)
-    selected = [path for path in paths if str(path.relative_to(root)) in changed]
-    messages = []
+def planning_feedback(
+    root: Path, changed: set[str], pushed: Collection[str] = ()
+) -> tuple[str, bool]:
+    """The notice of the Draft plans, and whether one holds the turn; a waiting plan that is not in `changed` or in the session's own `pushed` files is only counted."""
+    paths = {str(path.relative_to(root)): path for path in plan_files(root)}
+    selected = changed.intersection(paths)
+    messages: list[str] = []
+    waiting: list[str] = []
     unfinished = False
-    for path in selected or paths:
-        content = path.read_text()
+    for name, path in paths.items():
+        own = name in changed or name in pushed
+        if selected and not own:
+            continue
+        content = read_plan(path)
         if plan_status(content) != "Draft":
             continue
-        errors, stuck = _draft_errors(content)
-        if stuck and not selected:
+        errors, stuck = draft_errors(content)
+        if stuck and name not in changed:
             from change_size import held_by_base
 
-            if held_by_base(root, path):
+            if selected or held_by_base(root, path):
                 continue
-        unfinished |= stuck
-        messages.append(f"{path.relative_to(root)}: " + "; ".join(errors))
-    notice = (
-        "Hard Eng: Planning incomplete — " + " | ".join(messages) if messages else ""
-    )
-    return notice, unfinished
+        noted, holds = design_notice(root, path, errors, stuck)
+        if holds or own:
+            unfinished |= holds
+            messages.append(f"{name}: {noted}")
+        else:
+            waiting.append(name)
+    if messages:
+        return "Hard Eng: Planning incomplete — " + " | ".join(messages), unfinished
+    shown = ", ".join(waiting[:3]) + (", …" if len(waiting) > 3 else "")
+    text = f"Hard Eng: plans that wait for an answer, outside this session's open changes: {len(waiting)} ({shown})"
+    return text if waiting else "", False
 
 
 def build_in_progress(root: Path, changed: set[str]) -> bool:
     """Ready plans with pending verification are mid-build, not finished."""
     paths = plan_files(root)
     selected = [path for path in paths if str(path.relative_to(root)) in changed]
+
+    def building(text: str) -> bool:
+        sections = plan_sections(text, allow_placeholders=True)
+        return (
+            header_status(text) == "Ready"
+            and field(sections["Verification"], "Result") == "Pending"
+        )
+
     try:
-        contents = [path.read_text() for path in selected or paths]
+        contents = carried_by_steps(root, selected or paths, building)
         # Complete plans are validated as usual; the unfinished ones decide.
         active = [
             text for text in contents if plan_status(text) not in {None, "Complete"}
         ]
-        return bool(active) and all(
-            header_status(text) == "Ready"
-            and field(
-                plan_sections(text, allow_placeholders=True)["Verification"], "Result"
-            )
-            == "Pending"
-            for text in active
-        )
+        return bool(active) and all(building(text) for text in active)
     except (OSError, ValueError, KeyError):
         return False
 
 
 def touched_since_update(path: Path) -> bool:
-    """A long-lived branch differs from its base in every plan; only edits after the last Hard Eng update count."""
-    root = path.parent
+    """A long-lived branch differs from its base in every plan; only a commit after the last Hard Eng update that touches the plan counts, and an update with no parent in this history counts every plan."""
+    log = (path.parent, "log", "-1", "--format=%H %P")
     try:
-        if _git_output(root, "status", "--porcelain", "--", path.name).strip():
+        if _git_output(path.parent, "status", "--porcelain", "--", path.name).strip():
             return True
-        updated = _git_output(
-            root, "log", "-1", "--format=%cI", "--", f":/{SOURCE_FILE}"
-        ).strip()
-        written = _git_output(
-            root, "log", "-1", "--format=%aI", "--", path.name
-        ).strip()
+        updated, *parents = _git_output(*log, "--", f":/{SOURCE_FILE}").split() or [""]
+        after = ("--no-merges", "--ancestry-path", f"{updated}..HEAD", "--", path.name)
+        return not parents or bool(_git_output(*log, *after).strip())
     except (subprocess.CalledProcessError, OSError):
         return True
-    return (
-        not updated
-        or not written
-        or datetime.fromisoformat(written) > datetime.fromisoformat(updated)
-    )
+
+
+def lazy_age(path: Path) -> Callable[[], bool]:
+    asked: list[bool] = []
+
+    def age() -> bool:
+        asked[:] = asked or [touched_since_update(path)]
+        return asked[0]
+
+    return age
 
 
 def reasoned(value: str, name: str) -> None:
@@ -560,185 +489,217 @@ def reasoned(value: str, name: str) -> None:
         raise ValueError(f"'{name}:' needs a reason; write `None — <reason>`")
 
 
-def claimed_tests(sections: dict[str, str]) -> dict[str, list[tuple[str, str]]]:
-    """The `path::test` names of test files in each Same cause and Retro value, by field."""
-    from plan_tests import names_tests
-
-    found: dict[str, list[tuple[str, str]]] = {}
-    for text in (sections["Repository context"], sections["Verification"]):
-        name = ""
-        for line in text.split("\n"):
-            label = line.partition(":")[0]
-            titled = "A" <= label[:1] <= "Z" and label.translate(LABEL_FILLER).isalnum()
-            if line[:1] == "#" or (titled and label != line):
-                name = label if label in {"Same cause", "Retro"} else ""
-            if name:
-                found.setdefault(name, []).extend(
-                    (path, test.split("[", 1)[0])
-                    for path, test in TEST_REFERENCE.findall(line)
-                    if (names_tests if name == "Retro" else _is_test)(
-                        PurePosixPath(path)
-                    )
-                )
-    return found
-
-
-def newer_fields(
-    sections: dict[str, str],
-    status: str,
+def validate_plan(
+    path: Path,
     *,
-    legacy: bool,
-    changed: bool,
-    age: Callable[[], bool] | None,
-) -> None:
-    """Old Complete plans skip Same cause; Single source and Retro bind only edited plans."""
-    if not legacy:
-        reasoned(field(sections["Repository context"], "Same cause"), "Same cause")
-        acceptance_tests(sections)
-    if not changed:
-        return
-    try:
-        field(sections["Repository context"], "Single source")
-        if status == "Complete":
-            reasoned(field(sections["Verification"], "Retro"), "Retro")
-    except ValueError:
-        if age is None or age():
-            raise
-
-
-def validate_plan(path: Path, *, changed: bool = True) -> str:
+    changed: bool = True,
+    age: Callable[[], bool] | None = None,
+) -> str:
     """Unchanged Complete plans predate later rules such as the E2E field."""
-    content = path.read_text()
-    sections = plan_sections(content)
-    status = header_status(content)
+    from plan_runs import active_plan_errors
+
+    content = read_plan(path)
+    sections, errors = _parse_sections(content)
+    try:
+        status = header_status(content)
+    except ValueError as error:
+        errors.extend(fault_entries(error))
+        raise PlanFaults(errors, separator="; ") from error
     if status not in STAGES:
-        raise ValueError("plan Status must be Draft, Ready or Complete")
-    verification = sections["Verification"]
+        errors.append("plan Status must be Draft, Ready or Complete")
+        raise PlanFaults(errors, separator="; ")
     if status == "Draft":
-        _, _, errors = draft_handoff(sections)
-        if errors:
-            raise ValueError("; ".join(errors))
-        return status
-    if not no_blockers(field(sections["Decisions + authorization"], "Blockers")):
-        raise ValueError("ready/complete plan has unresolved Blockers")
-    legacy = status == "Complete" and not changed
-    asked: list[bool] = []
-
-    def age() -> bool:
-        asked[:] = asked or [touched_since_update(path)]
-        return asked[0]
-
-    soft = age if status == "Complete" else None
-    errors = readiness_errors(sections, status, legacy=legacy, age=soft, plan=path)
+        if sections.get("Decisions + authorization", "").strip():
+            errors.extend(draft_handoff(sections)[2])
+    else:
+        errors.extend(
+            active_plan_errors(
+                path, content, sections, status, changed=changed, age=age
+            )
+        )
     if errors:
-        raise ValueError("; ".join(errors))
-    newer_fields(sections, status, legacy=legacy, changed=changed, age=soft)
-    if status == "Complete":
-        markers = CHECKBOX_LABEL.findall(content)
-        if any(marker.lower() != "x" for marker in markers):
-            raise ValueError("complete plan has unchecked requirements")
-        try:
-            proof(verification, {"Passed"})
-        except ValueError as error:
-            raise ValueError(f"Verification: {error}") from error
+        raise PlanFaults(errors, separator="; ")
     return status
+
+
+def plain_path(raw: str) -> bool:
+    """Whether a row word is a path that Git takes: not empty, no leading `/` and no `..` part; any other word is prose."""
+    return (
+        bool(raw) and not raw.startswith("/") and ".." not in PurePosixPath(raw).parts
+    )
+
+
+def line_references(line: str) -> list[tuple[str, str]]:
+    """The `path::test` names in the text of one checkbox line, without a `[case]` suffix."""
+    return [
+        (path, name.split("[", 1)[0]) for path, name in TEST_REFERENCE.findall(line)
+    ]
+
+
+def acceptance_references(sections: dict[str, str]) -> list[tuple[str, str]]:
+    """The `path::test` names of every acceptance line, whatever the form of the other lines."""
+    return [
+        reference
+        for line in CHECKBOX_REST.findall(sections["Acceptance + steps"])
+        for reference in line_references(line)
+    ]
 
 
 def acceptance_tests(
     sections: dict[str, str],
+    *,
+    late: bool = False,
 ) -> tuple[list[tuple[str, str]], set[str]]:
     """Each acceptance checkbox names its `path::test` or requirement ID, or N/A — reason."""
     from requirement_registry import REQUIREMENT_ID
 
-    references: list[tuple[str, str]] = []
     requirements: set[str] = set()
+    missing_lines: list[str] = []
     for line in CHECKBOX_REST.findall(sections["Acceptance + steps"]):
         found = TEST_REFERENCE.findall(line)
         named = set(REQUIREMENT_ID.findall(line))
+        if found:
+            named = {name for name in named if not name.startswith("HE-")}
         if not found and not named and not NOT_APPLICABLE_PROOF.search(line):
-            raise ValueError(
+            missing_lines.append(
                 "Acceptance + steps line needs a `path::test name` reference, "
                 f"a requirement ID or N/A — reason:{line[:80]}"
             )
-        references.extend((path, name.split("[", 1)[0]) for path, name in found)
         requirements |= named
-    return references, requirements
+    if missing_lines and not late:
+        raise PlanFaults(missing_lines, separator="; ")
+    return acceptance_references(sections), requirements
 
 
-def untested_requirements(root: Path, requirements: set[str]) -> list[str]:
-    from requirement_registry import registry_entries, requirement_tests
+def _validate_target(root: Path, content: str) -> None:
+    from ship_scope import plan_target_problem
 
-    entries, _ = registry_entries(root)
-    tests = requirement_tests(root)
-    return sorted(
-        requirement
-        for requirement in requirements
-        if entries.get(requirement, ("retired",))[0] == "retired"
-        or requirement not in tests
-    )
+    verification = plan_sections(content)["Verification"]
+    if problem := plan_target_problem(root, verification):
+        raise ValueError(problem)
 
 
-def _validate_shipping(root: Path, path: Path, status: str) -> None:
-    content = path.read_text()
-    if status in {"Ready", "Complete"} and DELIVERY_TARGET_FIELD.search(content):
-        from shipping import plan_target_problem
-
-        verification = plan_sections(content)["Verification"]
-        if problem := plan_target_problem(root, verification):
-            raise ValueError(problem)
+def _validate_ready_shipping(root: Path, path: Path) -> None:
+    if DELIVERY_TARGET_FIELD.search(content := read_plan(path)):
+        _validate_target(root, content)
 
 
-def plan_stage(root: Path, path: Path, changed: set[str]) -> str:
-    from plan_parent import parent_problem
-    from plan_tests import missing_tests
+def _validate_complete_shipping(
+    root: Path, path: Path, age: Callable[[], bool], *, edited: bool = True
+) -> None:
+    content = read_plan(path)
+    if DELIVERY_TARGET_FIELD.search(content):
+        _validate_target(root, content)
+        return
+    if not edited:
+        return
+    records = KEPT.get("records")
+    key = ("policy", str(root))
+    if (records is not None and key in records and records[key] is None) or not (
+        root / "hard-eng.gates.json"
+    ).is_file():
+        return
+    if not age():
+        return
+    from ship_scope import missing_target_problem
+
+    if problem := missing_target_problem(root):
+        raise ValueError(problem)
+
+
+def plan_stage(root: Path, path: Path, changed: set[str], base: str) -> str:
+    from plan_tests import named_test_problem
 
     try:
         edited = str(path.relative_to(root)) in changed
-        status = validate_plan(path, changed=edited)
-        parent_problem(root, path)
+        age = lazy_age(path)
+        status = validate_plan(path, changed=edited, age=age)
+        scope_problem(root, path, changed, base)
         if status == "Complete" and edited:
-            sections = plan_sections(path.read_text())
-            references, requirements = acceptance_tests(sections)
-            named = {"acceptance": references, **claimed_tests(sections)}
-            for line, found in named.items():
-                if missing := missing_tests(root, found):
-                    raise ValueError(
-                        f"{line} names tests that do not exist: " + ", ".join(missing)
-                    )
-            if untested := untested_requirements(root, requirements):
-                raise ValueError(
-                    "acceptance names unknown, retired or untested requirements: "
-                    + ", ".join(untested)
-                )
-        _validate_shipping(root, path, status)
+            named_test_problem(root, plan_sections(read_plan(path)))
+        if status == "Complete":
+            _validate_complete_shipping(root, path, age, edited=edited)
+        elif status == "Ready":
+            _validate_ready_shipping(root, path)
     except ValueError as error:
-        raise ValueError(f"{path.relative_to(root)}: {error}") from error
+        from plan_parent import stage_faults
+
+        raise stage_faults(root, path, error) from error
     return status
 
 
-def _is_test(path: PurePosixPath) -> bool:
+def is_test_name(path: PurePosixPath) -> bool:
     name = path.name
     return (
-        bool(TEST_FOLDERS.intersection(path.parts[:-1]))
-        or name.startswith("test_")
+        name.startswith("test_")
         or name.endswith(("_test.py", "_test.dart", "Tests.swift"))
         or bool(TEST_FILE_SUFFIX.search(name))
     )
 
 
-def _git_output(root: Path, *args: str) -> str:
+def _is_test(path: PurePosixPath) -> bool:
+    return bool(TEST_FOLDERS.intersection(path.parts[:-1])) or is_test_name(path)
+
+
+def _git_output(
+    root: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    answers: tuple[int, ...] = (0,),
+) -> str:
+    """Git's output in `root`; through the guarded runner when `env` is given, where an exit in `answers` other than 0 raises `CalledProcessError`."""
+    if args[0] == "diff" and args[-1] == "--":
+        args = (*args, *left_out())
+    if env is not None:
+        from worktree_guard import guarded_output
+
+        return guarded_output(["git", *args], root, env, answers)
     return subprocess.check_output(
         ["git", *args], cwd=root, text=True, stderr=subprocess.DEVNULL
     )
 
 
-def release_references(root: Path) -> tuple[str, ...]:
-    return keep(
-        "references", ("release_references", str(root)), lambda: _references(root)
-    )
+def held_text(
+    root: Path, reference: str, name: str, *, env: dict[str, str] | None = None
+) -> str | None:
+    try:
+        if env is None:
+            return _git_output(root, "show", f"{reference}:{name}")
+        from worktree_guard import guarded_text
+
+        return guarded_text(root, reference, name, env)
+    except (subprocess.CalledProcessError, OSError):
+        return None
 
 
-def _references(root: Path) -> tuple[str, ...]:
+def judged_text(root: Path, name: str, head: str = "HEAD") -> str:
+    """The work-tree text of a plan, or its text at `head` when a caller names that commit."""
+    if head != "HEAD":
+        return _git_output(root, "show", f"{head}:{name}")
+    return read_plan(root / name)
+
+
+def origin_default(root: Path, env: dict[str, str] | None = None) -> str:
+    """The remote's default branch as this clone last saw it, with no network call; empty when it saw none."""
+    name = ("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    try:
+        seen = _git_output(root, *name, env=env, answers=(0, 1)).strip()
+    except (subprocess.CalledProcessError, OSError):
+        seen = ""
+    return seen.removeprefix("origin/")
+
+
+def release_references(
+    root: Path, *, shipping_base: str | None = None, env: dict[str, str] | None = None
+) -> tuple[str, ...]:
+    if shipping_base is not None:
+        return f"origin/{shipping_base}", shipping_base
+    given = [] if env is None else [env]  # A released judge takes no `env` here.
+    key = ("release_references", str(root))
+    return keep("references", key, lambda: _references(root, *given))
+
+
+def _references(root: Path, env: dict[str, str] | None = None) -> tuple[str, ...]:
     from shipping import ShippingError, load_policy
 
     try:
@@ -748,35 +709,64 @@ def _references(root: Path) -> tuple[str, ...]:
     if policy:
         return f"origin/{policy['base']}", policy["base"]
     try:
-        local = _git_output(root, "config", "--get", "init.defaultBranch").strip()
+        local = _git_output(
+            root, "config", "--get", "init.defaultBranch", env=env, answers=(0, 1)
+        ).strip()
     except (subprocess.CalledProcessError, OSError):
         local = "master"  # Git's own default when init.defaultBranch is unset.
     return "origin/main", "main", "origin/HEAD", local
 
 
-def default_branch_point(root: Path) -> str | None:
+def default_branch_point(
+    root: Path, *, protected: tuple[str, dict[str, str]] | None = None
+) -> str | None:
+    if protected is not None:
+        shipping_base, env = protected
+        return _point(root, env, shipping_base)[0]
+    return point_and_reference(root)[0]
+
+
+def point_and_reference(root: Path) -> tuple[str | None, str]:
     return keep("references", ("branch_point", str(root)), lambda: _point(root))
 
 
-def _point(root: Path) -> str | None:
-    for reference in release_references(root):
+def _point(
+    root: Path, env: dict[str, str] | None = None, shipping_base: str | None = None
+) -> tuple[str | None, str]:
+    for reference in release_references(root, shipping_base=shipping_base, env=env):
         try:
-            return _git_output(root, "merge-base", "HEAD", reference).strip()
+            point = _git_output(
+                root, "merge-base", "HEAD", reference, env=env, answers=(0, 1, 128)
+            )
+            return point.strip(), reference
         except (subprocess.CalledProcessError, OSError):
             continue
-    return None
+    return None, ""
+
+
+def note_targets(root: Path, base: str | None, stage: str | None, quick: bool) -> None:
+    """The full Ready check names each changed plan whose target stops at the PR."""
+    if stage == "Ready" and not quick:
+        from ship_scope import target_notes
+
+        for note in target_notes(root, base):
+            print(note, flush=True)
+
+
+class ScopeError(ValueError):
+    """The base names no commit, so no plan can be judged; the check stops at once."""
 
 
 def validate_plans(
     root: Path, base: str | None = None, stage: str | None = None
 ) -> str:
     from change_size import (
+        dependency_bump_needs_no_plan,
         judged_plans,
         judged_point,
         plan_not_needed,
-        update_only,
+        update_needs_no_plan,
     )
-    from plan_parent import may_ride_along
     from plan_tests import unchanged_plan_test_problem
 
     explicit_stage = stage is not None
@@ -784,17 +774,13 @@ def validate_plans(
     base = base or judged_point(root)
     changed = changed_files(root, base or "HEAD")
     if changed is None:
-        raise ValueError("Cannot verify plan scope; fetch or supply a valid Git --base")
+        raise ScopeError("Cannot verify plan scope; fetch or supply a valid Git --base")
     if stage is None:
         stage = "Draft" if planning_only(root, changed) else "Complete"
-    # Unrelated open plans must not block a verified Hard Eng update branch.
-    if (
-        base is not None
-        and not explicit_stage
-        and changed
-        and update_only(root, base, changed)
-    ):
-        print("Plan: only files the verified Hard Eng update wrote; no plan needed.")
+    # Unrelated open plans must not block a verified Hard Eng update branch or a dependency version bump.
+    if update_needs_no_plan(
+        root, base, changed, explicit_stage
+    ) or dependency_bump_needs_no_plan(root, base, changed):
         return stage
     changed, paths, applicable = judged_plans(root, base, changed)
     unchanged_plan_test_problem(
@@ -804,34 +790,51 @@ def validate_plans(
         str(path.relative_to(root)) in changed for path in paths
     )
     if asks_size and plan_not_needed(root):
-        return stage
-    if not applicable and explicit_stage and not changed:
-        applicable = paths
-    if (
-        (changed != set() or explicit_stage)
-        and not applicable
-        and (asks_size or not plan_not_needed(root))
-    ):
-        raise ValueError(
-            "repository changes need an applicable PLAN.md; use the HE Plan template"
-        )
-    statuses = {path: plan_stage(root, path, changed) for path in applicable}
-    reached = any(
-        STAGES.index(status) >= STAGES.index(stage) for status in statuses.values()
-    )
-    effective_stage = "Complete"
-    for path, status in statuses.items():
-        if STAGES.index(status) < STAGES.index(stage):
-            # A Draft plan claims no implementation, and a Ready parent holds the open steps; both may ride along with finished work.
-            if reached and may_ride_along(root, path, status, statuses, stage):
-                continue
-            steps = {"Draft": DRAFT_STEP, "Ready": f". {BUILD_STEP}" * typed}
-            step = steps[status] if stage == "Complete" and not explicit_stage else ""
+        final_stage = stage
+        del applicable[:]
+    else:
+        if not applicable and explicit_stage and not changed:
+            applicable = paths
+        if (
+            (changed != set() or explicit_stage)
+            and not applicable
+            and (asks_size or not plan_not_needed(root))
+        ):
             raise ValueError(
-                f"{path.relative_to(root)}: plan is {status}; this check requires {stage}{step}{OTHER_PLAN * asks_size}"
+                "repository changes need an applicable PLAN.md; use the HE Plan template"
             )
-        effective_stage = min(effective_stage, status, key=STAGES.index)
-    return stage if explicit_stage or not applicable else effective_stage
+        statuses = each_stage(
+            applicable,
+            lambda path: plan_stage(root, path, changed, base or "HEAD"),
+            OTHER_PLAN * asks_size,
+        )
+        reached = any(
+            STAGES.index(status) >= STAGES.index(stage) for status in statuses.values()
+        )
+        effective_stage = "Complete"
+        for path, status in statuses.items():
+            if STAGES.index(status) < STAGES.index(stage):
+                from plan_runs import refuse_stage
+
+                refuse_stage(
+                    root,
+                    path,
+                    status,
+                    statuses,
+                    stage,
+                    reached=reached,
+                    typed=typed,
+                    explicit_stage=explicit_stage,
+                    asks_size=asks_size,
+                )
+                continue
+            effective_stage = min(effective_stage, status, key=STAGES.index)
+        final_stage = stage if explicit_stage or not applicable else effective_stage
+    if NIGHTLY_UNCONFIGURED[0] is not root and (applicable or changed):
+        from project_files import check_nightly_plan
+
+        check_nightly_plan(root, applicable, base or "HEAD", final_stage, changed)
+    return final_stage
 
 
 ADR_NAME = re.compile(r"docs/adr/\d{4}-[^/]+\.md")
@@ -849,28 +852,19 @@ def decision_prefixes(content: str) -> list[str]:
 
 
 def accepted_decisions(root: Path) -> list[tuple[str, str, list[str]]]:
+    if not (root / "docs/adr").is_dir():
+        return []
+    args = (*GIT_LISTING[1:], "ls-files", "--cached", "--others", "--exclude-standard")
+    names = _git_output(root, *args, "-z", "--", "docs/adr").split("\0")
     found = []
-    for path in repository_files(root):
-        name = path.relative_to(root).as_posix()
-        if ADR_NAME.fullmatch(name):
+    for name in sorted(set(names) - {""}):
+        path = root / name
+        if ADR_NAME.fullmatch(name) and path.is_file() and not path.is_symlink():
             content = path.read_text(errors="replace")
             prefixes = decision_prefixes(content)
             if prefixes and decision_field(content, "Status") == "Accepted":
                 found.append((name, content, prefixes))
     return found
-
-
-def matched_decisions(root: Path, names: list[str]) -> dict[str, str]:
-    """ADR path to its title and Decision text, for each Accepted ADR whose prefix a name starts with."""
-    matched = {}
-    for name, content, prefixes in accepted_decisions(root):
-        if any(file.startswith(prefix) for file in names for prefix in prefixes):
-            title = content.splitlines()[0].lstrip("# ")
-            decision = DECISION_SECTION.search(content)
-            matched[name] = (
-                f"{title} ({name})\n{decision[1].strip() if decision else ''}"
-            )
-    return matched
 
 
 def validate_decisions(root: Path, base: str | None = None) -> None:
@@ -893,66 +887,38 @@ def validate_decisions(root: Path, base: str | None = None) -> None:
                     f"{name} needs an 'Applies to:' line under Status listing path "
                     "prefixes in backticks, such as Applies to: `src/payments/`"
                 )
-    before: list[str] = []
-    try:
-        before = _git_output(root, "ls-tree", "-r", "--name-only", "-z", point).split(
-            "\0"
-        )
-    except (subprocess.CalledProcessError, OSError):
-        pass
-    now = [path.relative_to(root).as_posix() for path in repository_files(root)]
-    for name, _, prefixes in accepted_decisions(root):
-        found += [
-            f"{name}: this change removes the last file under {prefix}; update the "
-            "decision's 'Applies to:' line or mark it Superseded"
-            for prefix in prefixes
-            if any(file.startswith(prefix) for file in before)
-            and not any(file.startswith(prefix) for file in now)
-        ]
+    if accepted := accepted_decisions(root):
+        before: list[str] = []
+        try:
+            listed = _git_output(root, "ls-tree", "-r", "--name-only", "-z", point)
+            before = names_seen(listed.split("\0"))
+        except (subprocess.CalledProcessError, OSError):
+            pass
+        now = regular_files(root, listed_with_blobs(root))[1]
+        for name, _, prefixes in accepted:
+            found += [
+                f"{name}: this change removes the last file under {prefix}; update the "
+                "decision's 'Applies to:' line or mark it Superseded"
+                for prefix in prefixes
+                if any(file.startswith(prefix) for file in before)
+                and not any(file.startswith(prefix) for file in now)
+            ]
     if found:
         raise ValueError(
             "HE-ADR-SCOPE: Decision records are out of date: " + "; ".join(found)
         )
 
 
-def validate_attribution(root: Path, base: str | None = None) -> None:
-    from agent_hooks import attribution_off, reject_attribution
-
-    if (
-        not attribution_off(root, "commit")
-        or subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-            cwd=root,
-            stdout=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-    ):
-        return
-    point = base or default_branch_point(root) or "HEAD"
-    span = "HEAD" if ALL_ZERO_OBJECT_ID.fullmatch(point) else f"{point}..HEAD"
-    try:
-        log = _git_output(root, "log", "--format=%x1e%h%x1f%ae%x1f%ce%n%B", span)
-    except subprocess.CalledProcessError as error:
-        raise ValueError(
-            "Cannot verify commit attribution; fetch or supply a valid Git --base"
-        ) from error
-    for entry in filter(None, log.split("\x1e")):
-        header, _, text = entry.partition("\n")
-        revision, *emails = header.split("\x1f")
-        if any(CLAUDE_EMAIL.fullmatch(email) for email in emails):
-            raise ValueError(f"Commit {revision} has a Claude author or committer")
-        reject_attribution(root, "commit", text, f"Commit {revision}")
-
-
-CLAUDE_EMAIL = re.compile(r"noreply@anthropic\.com", re.IGNORECASE)
-
-
 def validate_records(root: Path, base: str | None) -> None:
-    validate_decisions(root, base)
-    validate_attribution(root, base)
+    from commit_attribution import validate_attribution
     from requirement_registry import validate_requirements
 
-    validate_requirements(root)
+    problems: list[str] = []
+    _collect(problems, lambda: validate_decisions(root, base))
+    _collect(problems, lambda: validate_attribution(root, base))
+    _collect(problems, lambda: validate_requirements(root))
+    if problems:
+        raise ValueError("\n".join(problems))
 
 
 def validate_documents(root: Path) -> None:
@@ -984,15 +950,14 @@ def validate_documents(root: Path) -> None:
             )
 
 
-def plan_base(root: Path, base: str | None, plan_stage: str | None) -> str | None:
+def plan_base(
+    root: Path, base: str | None, plan_stage: str | None, full: bool = False
+) -> str | None:
     from shipping import passed_branch_point
 
-    if base is not None or plan_stage is None:
+    if full or base is not None or plan_stage is None:
         return base
     if point := passed_branch_point(root):
-        print(
-            f"Base-branch commit {point} passed the required CI checks; "
-            "checking only changes since it.",
-            flush=True,
-        )
+        msg = f"Base-branch commit {point} passed the required CI checks; checking only changes since it."
+        print(msg, flush=True)
     return point

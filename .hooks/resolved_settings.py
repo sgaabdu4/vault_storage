@@ -1,26 +1,31 @@
 """Judge the settings that Ruff, Fallow and Dart Decimate print for each gate, so no spelling of a setting can hide a narrowed rule set."""
 
+import shutil
 import subprocess
+import threading
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
 from command_words import direct, launch
-from dart_boundaries import nested_package_patterns
-from decimate_resolved import decimate_hits, option_hits, scanned_folder
+from decimate_resolved import LIMITS, decimate_hits, option_hits, scanned_folder
 from decimate_resolved import default_config as decimate_defaults
+from dependency_graph import nested_package_patterns
 from fallow_report import (
+    HEALTH_LIMITS,
     named_config,
     native_fallow_command,
     native_scanner_command,
     option,
 )
-from fallow_resolved import default_config, fallow_hits
+from fallow_resolved import Proof, default_config, fallow_hits
 from gate_config import Gate, Group
+from project_files import keep
 from project_setup import package_script_invocation
 from ruff_settings import option_words
-from ruff_table import ruff_hits
+from ruff_table import parse, ruff_hits
 from scope_check import (
     RUFF_SUFFIXES,
     governing_samples,
@@ -29,19 +34,36 @@ from scope_check import (
     refusal,
     requires_python_of,
 )
-from tool_setup import managed_command
+from tool_setup import command_uv_env, managed_command
+
+
+def ruff_probe(
+    prefix: list[str], arguments: list[str], directory: Path, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    command = [*prefix, *arguments]
+    environment = command_uv_env(prefix, directory=directory)
+    done = subprocess.run(
+        command,
+        cwd=directory,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if done.returncode and environment and "UV_TOOL_DIR" in environment:
+        from sandbox_uv_cache import cache_failure_note
+
+        if note := cache_failure_note(command, directory, environment, done.stderr):
+            raise ValueError(done.stderr.strip() + note)
+    return done
 
 
 def printed(
     prefix: list[str], arguments: list[str], directory: Path, timeout: float
 ) -> str:
-    done = subprocess.run(
-        [*prefix, "check", "--show-settings", *arguments],
-        cwd=directory,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+    done = ruff_probe(
+        prefix, ["check", "--show-settings", *arguments], directory, timeout
     )
     if done.returncode:
         raise ValueError(
@@ -54,14 +76,7 @@ def shown(
     prefix: list[str], arguments: list[str], directory: Path, timeout: float
 ) -> set[str]:
     """The files that ruff checks for this gate, relative to the gate folder."""
-    done = subprocess.run(
-        [*prefix, "check", "--show-files", *arguments],
-        cwd=directory,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    done = ruff_probe(prefix, ["check", "--show-files", *arguments], directory, timeout)
     if done.returncode:
         raise ValueError(
             f"HE-NO-SWITCH-OFF: ruff could not list the files of this gate: {done.stderr.strip()}"
@@ -75,6 +90,35 @@ def shown(
 
 
 Task = Callable[[], list[str]]
+
+
+_DEFAULTS_LOCK = threading.Lock()
+
+
+def _binary_cache_key(tool: str) -> tuple[str, ...] | None:
+    found = shutil.which(tool)
+    if not found:
+        return None
+    try:
+        resolved = Path(found).resolve()
+        return (
+            "resolved_defaults",
+            tool,
+            str(resolved),
+            str(resolved.stat().st_mtime_ns),
+        )
+    except OSError:
+        return None
+
+
+def _cached_defaults(
+    tool: str, loader: Callable[[float], dict[str, object]], timeout: float
+) -> dict[str, object]:
+    key = _binary_cache_key(tool)
+    if key is None:
+        return loader(timeout)
+    with _DEFAULTS_LOCK:
+        return keep("freshness", key, lambda: loader(timeout))
 
 
 class Defaults:
@@ -102,16 +146,24 @@ class Defaults:
 
     def decimate(self) -> Future[dict[str, object]]:
         if self.decimate_run is None:
-            self.decimate_run = self.pool.submit(decimate_defaults, self.timeout)
+            self.decimate_run = self.pool.submit(
+                _cached_defaults, "dart-decimate", decimate_defaults, self.timeout
+            )
         return self.decimate_run
 
     def fallow(self) -> Future[dict[str, object]]:
         if self.fallow_run is None:
-            self.fallow_run = self.pool.submit(default_config, self.timeout)
+            self.fallow_run = self.pool.submit(
+                _cached_defaults, "fallow", default_config, self.timeout
+            )
         return self.fallow_run
 
 
 Scope = tuple[Path, list[Group], Group, Gate]
+Judged = tuple[Path, Gate, list[str], str]
+LIMIT_ROLES = {"lint", "complexity"}
+LIMIT_LINES = ("limit lines",)
+LIMIT_RUN = ("Ready", None, None)
 
 
 ANNOTATION_SET = "ANN,TID251,RUF017,ASYNC210"
@@ -147,6 +199,7 @@ def ruff_tasks(
     scope: Scope,
     defaults: Defaults,
     timeout: float,
+    record: list[Judged] | None = None,
 ) -> list[Task]:
     root, every, group, gate = scope
     directory = root / group["path"]
@@ -166,6 +219,7 @@ def ruff_tasks(
             (tuple(prefix), arguments[1:], directory, gate, timeout),
             (children, roots),
             defaults.ruff(tuple(prefix), gate.get("role")),
+            record if record is not None and gate.get("role") in LIMIT_ROLES else None,
         )
     ]
     if launcher[:2] == ["uv", "run"]:
@@ -218,14 +272,7 @@ def own_binary_hits(
     prefix: list[str], directory: Path, gate: Gate, timeout: float
 ) -> list[str]:
     """`uv run` runs the file the project environment holds under the tool's name: it must be a file that the ruff package installed, not a workspace member's script or a copy."""
-    done = subprocess.run(
-        [*prefix, "python", "-c", OWN_BINARY, "ruff"],
-        cwd=directory,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    done = ruff_probe(prefix, ["python", "-c", OWN_BINARY, "ruff"], directory, timeout)
     if done.stdout.strip() == "ok":
         return []
     return [
@@ -237,6 +284,7 @@ def ruff_gate_hits(
     run: tuple[tuple[str, ...], list[str], Path, Gate, float],
     scope: tuple[frozenset[str], frozenset[Path]],
     baseline: Future[str],
+    record: list[Judged] | None = None,
 ) -> list[str]:
     children, roots = scope
     prefix, arguments, directory, gate, timeout = run
@@ -247,6 +295,8 @@ def ruff_gate_hits(
         settings = printed(
             list(prefix), [*options, *([sample] if sample else [])], directory, timeout
         )
+        if record is not None:
+            record.append((directory, gate, arguments, settings))
         hits += [
             hit
             for hit in ruff_hits(
@@ -269,6 +319,16 @@ def ruff_gate_hits(
     ]
 
 
+def coverage_reports(groups: list[Group]) -> list[str]:
+    """The coverage reports that the tests gates of these groups write."""
+    return [
+        gate["report"]["coverage"]
+        for group in groups
+        for gate in group["checks"]
+        if gate.get("role") == "tests" and gate.get("report", {}).get("coverage")
+    ]
+
+
 def fallow_tasks(
     scope: Scope,
     defaults: Defaults,
@@ -276,17 +336,21 @@ def fallow_tasks(
 ) -> list[Task]:
     root, every, group, gate = scope
     directory = root / group["path"]
-    judged = direct(gate["command"], directory)
-    invocation = native_fallow_command(judged) if judged else None
+    invocation = fallow_invocation(gate["command"], directory)
     if invocation is None:
         return []
     children = nested_package_patterns(group, every, gate.get("role", ""))
-    reports = [
-        other["report"]["coverage"]
-        for other in group["checks"]
-        if other.get("role") == "tests" and other.get("report", {}).get("coverage")
+    configured = [
+        other
+        for other in every
+        if (other["path"], other.get("language"))
+        == (group["path"], group.get("language"))
     ]
-    proof = (reports, option(invocation, "--coverage"))
+    proof = (
+        coverage_reports([group]),
+        option(invocation, "--coverage"),
+        coverage_reports(configured or [group]),
+    )
     return [
         partial(
             fallow_gate_hits,
@@ -297,6 +361,11 @@ def fallow_tasks(
     ]
 
 
+def fallow_invocation(command: list[str], directory: Path) -> list[str] | None:
+    found = launch(command, directory)
+    return native_fallow_command(found[1]) if found else None
+
+
 def fallow_gate_hits(
     run: tuple[
         Path,
@@ -304,7 +373,7 @@ def fallow_gate_hits(
         frozenset[str],
         Gate,
         float,
-        tuple[list[str], str | None],
+        Proof,
     ],
     roots: frozenset[Path],
     defaults: Future[dict[str, object]],
@@ -325,17 +394,17 @@ def decimate_tasks(
     root, every, group, gate = scope
     command = scan_command(root / group["path"], gate)
     scan = group.get("language") == "dart" and gate.get("role") in SCAN_ROLES
-    if command[:1] != ["dart-decimate"]:
+    kind = decimate_kind(command, gate.get("role"))
+    if kind == "unreadable":
         return [partial(named_hits, gate, [unreadable_hit(command)])] if scan else []
-    if command[:2] != ["dart-decimate", "check"]:
+    if kind == "subcommand":
         return [partial(named_hits, gate, [subcommand_hit(command)])] if scan else []
     tasks: list[Task] = []
     if hits := option_hits(command, gate.get("role", "")):
         tasks.append(partial(named_hits, gate, hits))
-    folder = scanned_folder(command)
-    if folder != ".":
-        tasks.append(partial(other_folder_hits, gate, folder))
-    elif gate.get("role") == "dead-code-duplicates":
+    if kind == "folder":
+        tasks.append(partial(other_folder_hits, gate, scanned_folder(command)))
+    elif kind == "judged":
         children = nested_package_patterns(group, every, gate.get("role", ""))
         run = (
             root / group["path"],
@@ -346,6 +415,16 @@ def decimate_tasks(
         )
         tasks.append(partial(decimate_gate_hits, run, defaults.decimate()))
     return tasks
+
+
+def decimate_kind(command: list[str], role: object) -> str:
+    if command[:1] != ["dart-decimate"]:
+        return "unreadable"
+    if command[:2] != ["dart-decimate", "check"]:
+        return "subcommand"
+    if scanned_folder(command) != ".":
+        return "folder"
+    return "judged" if role == "dead-code-duplicates" else "other"
 
 
 def scan_command(directory: Path, gate: Gate) -> list[str]:
@@ -397,9 +476,18 @@ def validate_resolved(
     timeout: float,
     every: list[Group] | None = None,
     only: Gate | None = None,
+    defer_gate_judges: bool = False,
+    asked: tuple[object, ...] = (),
 ) -> None:
     """Run in the full check after the tools are installed; the Stop hook never runs it. `groups` are judged, `every` names all groups, so a parent knows its children."""
     every = groups if every is None else every
+    if only is None:
+        from python_setup import unread_dot_files_line
+
+        if line := unread_dot_files_line(root, groups, every):
+            print(line)
+    defer = defer_gate_judges and only is None
+    record: list[Judged] | None = [] if asked == LIMIT_RUN else None
     with ThreadPoolExecutor(max_workers=8) as pool:
         defaults = Defaults(pool, root, timeout)
         tasks = [
@@ -408,9 +496,17 @@ def validate_resolved(
             for gate in group["checks"]
             if only is None or gate is only
             for task in (
-                *ruff_tasks((root, every, group, gate), defaults, timeout),
-                *fallow_tasks((root, every, group, gate), defaults, timeout),
-                *decimate_tasks((root, every, group, gate), defaults, timeout),
+                *ruff_tasks((root, every, group, gate), defaults, timeout, record),
+                *(
+                    ()
+                    if defer
+                    else fallow_tasks((root, every, group, gate), defaults, timeout)
+                ),
+                *(
+                    ()
+                    if defer
+                    else decimate_tasks((root, every, group, gate), defaults, timeout)
+                ),
             )
         ]
         refused = [hit for found in pool.map(run_task, tasks) for hit in found]
@@ -419,17 +515,113 @@ def validate_resolved(
             "HE-NO-SWITCH-OFF: The settings that Ruff, Fallow and Dart Decimate print switch a check off, raise a limit or drop files:\n"
             + "\n".join(f"  {line}" for line in dict.fromkeys(refused))
         )
+    if record is not None and (lines := limit_lines(root, groups, record)):
+        keep("references", LIMIT_LINES, lambda: lines)
 
 
 def judge_before_run(
     root: Path, group: Group, gate: Gate, groups: list[Group] | None, timeout: float
 ) -> None:
-    """Judge the Fallow settings again right before Fallow starts, so a script that ran earlier in the check cannot change them after the first judge."""
+    """Judge Fallow and Dart Decimate settings right before the gate starts, so a script that ran earlier in the check cannot change them."""
     try:
-        judged = direct(gate["command"], root / group["path"])
+        fallow = fallow_invocation(gate["command"], root / group["path"])
     except ValueError:
-        judged = None
+        fallow = None
     scanner = scan_command(root / group["path"], gate)
     scan = group.get("language") == "dart" and gate.get("role") in SCAN_ROLES
-    if (judged and judged[0] == "fallow") or scan or scanner[:1] == ["dart-decimate"]:
+    if fallow is not None or scan or scanner[:1] == ["dart-decimate"]:
         validate_resolved(root, [group], timeout, groups, gate)
+
+
+RUFF_LIMITS = (
+    ("lint.mccabe.max-complexity", "linter.mccabe.max_complexity", "C901"),
+    ("lint.pylint.max-branches", "linter.pylint.max_branches", "PLR0912"),
+    ("lint.pylint.max-statements", "linter.pylint.max_statements", "PLR0915"),
+)
+
+
+def selects(arguments: list[str], code: str) -> bool:
+    for index, word in enumerate(arguments):
+        flag, equals, value = word.partition("=")
+        chosen = value if equals else "".join(arguments[index + 1 : index + 2])
+        if flag in {"--select", "--extend-select"} and any(
+            name == "ALL" or (name and code.startswith(name))
+            for name in chosen.split(",")
+        ):
+            return True
+    return False
+
+
+def ruff_values(arguments: list[str], settings: str) -> tuple[str, ...]:
+    found = parse(settings)
+    return tuple(
+        f"{name} {found[key][0]}"
+        for name, key, code in RUFF_LIMITS
+        if found.get(key) and selects(arguments, code)
+    )
+
+
+def ruff_lines(root: Path, groups: list[Group], record: list[Judged]) -> list[str]:
+    found = [
+        (group, gate, values)
+        for group in groups
+        for gate in group["checks"]
+        for directory, owner, arguments, settings in record
+        if owner is gate
+        and directory == root / group["path"]
+        and (values := ruff_values(arguments, settings))
+    ]
+    owners = {(id(group), id(gate)): (group, gate) for group, gate, _ in found}
+    labels = Counter(label(group, gate) for group, gate in owners.values())
+    sets: dict[tuple[str, ...], list[str]] = {}
+    for group, gate, values in found:
+        name = label(group, gate, groups if labels[label(group, gate)] > 1 else None)
+        names = sets.setdefault(values, [])
+        names += [] if name in names else [name]
+    named = len(sets) > 1
+    return [
+        f"Hard Eng limits, Ruff: {', '.join(values)}"
+        + (f" (gates: {', '.join(sorted(names))})." if named else ".")
+        for values, names in sets.items()
+    ]
+
+
+def label(group: Group, gate: Gate, groups: list[Group] | None = None) -> str:
+    from process_group import gate_selector
+
+    plain = f"{group['path']}/{gate['name']}"
+    qualifier = gate_selector(group, gate, groups).removesuffix(plain)
+    return f"{gate['name']} ({qualifier}{group['path']})"
+
+
+def judged_fallow(gate: Gate, directory: Path) -> bool:
+    try:
+        return fallow_invocation(gate["command"], directory) is not None
+    except ValueError:
+        return False
+
+
+def kind_lines(root: Path, groups: list[Group]) -> list[str]:
+    from fallow_table import HEALTH_KEYS
+
+    gates = [
+        (root / group["path"], gate) for group in groups for gate in group["checks"]
+    ]
+    health = ", ".join(
+        f"{name} {HEALTH_LIMITS[key]}" for name, key in HEALTH_KEYS.items()
+    )
+    decimate = ", ".join(f"{name} {value}" for name, value in LIMITS.items())
+    lines = {
+        f"Hard Eng limits, Fallow health: {health}. A CRAP score equal to health.maxCrap fails.": any(
+            judged_fallow(gate, directory) for directory, gate in gates
+        ),
+        f"Hard Eng limits, Decimate: {decimate}. A CRAP score equal to health.max_crap fails.": any(
+            decimate_kind(scan_command(directory, gate), gate.get("role")) == "judged"
+            for directory, gate in gates
+        ),
+    }
+    return [line for line, judged in lines.items() if judged]
+
+
+def limit_lines(root: Path, groups: list[Group], record: list[Judged]) -> list[str]:
+    return [*ruff_lines(root, groups, record), *kind_lines(root, groups)]

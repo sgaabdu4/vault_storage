@@ -4,9 +4,19 @@ import json
 import shutil
 import subprocess
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 TOOL = Path(__file__).with_name("dart_declarations.pubspec.yaml")
+# `dart pub` ends with 69 when it cannot reach the package server.
+NO_NETWORK = ("(exit 69)", "timed out")
+NEEDS_NETWORK = (
+    " This is Hard Eng's own Dart reader, not the project's code. It needs one run with "
+    "network to get its packages: run the check once with network access."
+)
+NO_PROOF = (
+    " The tests gate failed here, so no regression proof ran for it in this check."
+)
 
 PARSER = r"""
 import 'dart:convert';
@@ -101,6 +111,21 @@ def run_dart(
     return result.stdout
 
 
+def get_packages(folder: Path, timeout: float, result: str = "") -> None:
+    """Get the packages of a Dart reader, from the cache first; with no network the message names the step, then the `result` of the stop."""
+    resolve = ["pub", "get", "--enforce-lockfile"]
+    with suppress(ValueError):
+        run_dart([*resolve, "--offline"], folder, timeout)
+        return
+    try:
+        run_dart(resolve, folder, timeout)
+    except ValueError as error:
+        text = str(error)
+        if not any(mark in text for mark in NO_NETWORK):
+            raise
+        raise ValueError(text.rstrip(".") + "." + NEEDS_NETWORK + result) from error
+
+
 def erased_dart(files: set[Path]) -> set[Path]:
     candidates = sorted(file for file in files if file.suffix == ".dart")
     if not candidates:
@@ -110,11 +135,7 @@ def erased_dart(files: set[Path]) -> set[Path]:
         shutil.copyfile(TOOL, package / "pubspec.yaml")
         shutil.copyfile(TOOL.with_suffix(".lock"), package / "pubspec.lock")
         (package / "classify.dart").write_text(PARSER)
-        resolve = ["pub", "get", "--enforce-lockfile"]
-        try:
-            run_dart([*resolve, "--offline"], package, 120)
-        except ValueError:
-            run_dart(resolve, package, 120)
+        get_packages(package, 120, NO_PROOF)
         output = run_dart(
             ["--packages=.dart_tool/package_config.json", "classify.dart"],
             package,

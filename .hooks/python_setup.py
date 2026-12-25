@@ -5,16 +5,19 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import tomllib
 from collections.abc import Mapping
+from contextlib import suppress
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from dependency_graph import child_groups
 from gate_config import Gate, Group, require_roles
-from project_files import parse_project_text
+from project_files import SOURCE_FILE, parse_project_text
 from project_setup import dependency_command
 
+DOT_FOLDERS = "disable-project-excludes-heuristics"
 PYREFLY_REFUSED = (
     "ignore-missing-imports",
     "permissive-ignores",
@@ -112,6 +115,18 @@ def leave_out_children(
     runner = len(command) - 1 - command[::-1].index("pytest")
     ignores = [f"--ignore={root / below / child}" for child in children]
     return [*command[: runner + 1], *ignores, *command[runner + 1 :]]
+
+
+def leave_out_tests(
+    root: Path, command: list[str], group: Group, gate: Gate, related: bool
+) -> list[str]:
+    """What a tests gate leaves out: the files of child groups, then the files that the performance gate runs."""
+    command = leave_out_children(root, command, group, gate)
+    if gate.get("role") != "tests":
+        return command
+    from perf_split import leave_out_performance
+
+    return leave_out_performance(root, command, group, gate, related)
 
 
 def src_children(src: Path) -> list[tuple[str, Path]]:
@@ -385,7 +400,7 @@ def pyrefly_options(directory: Path) -> tuple[Path, Mapping[str, object] | None]
     return project, tomllib.loads(project.read_text()).get("tool", {}).get("pyrefly")
 
 
-def validate_pyrefly(directory: Path, root: Path) -> None:
+def validate_pyrefly(directory: Path, root: Path) -> Mapping[str, object] | None:
     """The types gate refuses a package whose Pyrefly settings are not strict."""
     file, options = pyrefly_options(directory)
     gap = pyrefly_gap(str(file.relative_to(root)), options)
@@ -393,6 +408,206 @@ def validate_pyrefly(directory: Path, root: Path) -> None:
         raise ValueError(
             f"Pyrefly requires strict checking without disabled diagnostics or Any import substitutions; {gap}"
         )
+    return options
+
+
+def own_excludes(options: Mapping[str, object]) -> list[str] | None:
+    """The project's own Pyrefly excludes as plain globs, in which `*` also stands for `/`; None when one of them is not read with certainty."""
+    listed = options.get("project-excludes", options.get("project_excludes", []))
+    if not isinstance(listed, list):
+        return None
+    globs: list[str] = []
+    for pattern in map(str, listed):
+        parts = PurePosixPath(pattern).parts
+        if (
+            not parts
+            or pattern.startswith("/")
+            or ".." in parts
+            or any(mark in pattern for mark in ("[", "\\", "***"))
+        ):
+            return None
+        forms = [""]
+        for part in parts[:-1]:
+            deeper = [f"{form}*/" for form in forms]
+            forms = (
+                [*forms, *deeper]
+                if part == "**"
+                else [f"{form}{part}/" for form in forms]
+            )
+        globs += [form + parts[-1] for form in forms]
+    return globs
+
+
+def left_out(name: PurePosixPath, globs: list[str]) -> bool:
+    """Whether a glob matches the file or a folder above it."""
+    from fnmatch import fnmatchcase
+
+    places = [str(place) for place in (name, *name.parents[:-1])]
+    return any(fnmatchcase(place, glob) for place in places for glob in globs)
+
+
+def dot_folder_files(
+    root: Path, group: Group, groups: list[Group], options: Mapping[str, object]
+) -> set[Path]:
+    """The project's own Python files in dot folders of a package: no installed file, no file that Git or the project's own settings leave out and none of a virtual environment."""
+    from deno_setup import without_child_packages
+    from gate_config import repository_files
+
+    excludes = own_excludes(options)
+    if excludes is None:
+        return set()
+
+    base = (root / group["path"]).resolve()
+    listed = [path.resolve() for path in repository_files(root)]
+    environments = [path.parent for path in listed if path.name == "pyvenv.cfg"]
+    files = {
+        path
+        for path in listed
+        if path.suffix == ".py"
+        and path.is_relative_to(base)
+        and any(part[0] == "." for part in path.relative_to(base).parts[:-1])
+        and not any(path.is_relative_to(place) for place in environments)
+        and not left_out(PurePosixPath(path.relative_to(base).as_posix()), excludes)
+    }
+    return without_child_packages(root, base, group, groups, files, include_tests=True)
+
+
+def types_command(
+    command: list[str],
+    owner: tuple[Path, Group, list[Group]],
+    files: set[Path],
+    options: Mapping[str, object] | None,
+    timeout: float,
+) -> list[str]:
+    """Pyrefly gets each file by name, and reads a named file also when its settings exclude it."""
+    from project_setup import python_target
+
+    directory = owner[0] / owner[1]["path"]
+    native = (directory / "pyrefly.toml").exists()
+    if options is not None and options.get(DOT_FOLDERS) is True:
+        files = files | dot_folder_files(*owner, options)
+    return [
+        *command,
+        "--config",
+        "pyrefly.toml" if native else "pyproject.toml",
+        *python_target(directory, timeout),
+        *map(str, sorted(files)),
+    ]
+
+
+def dot_folder_excludes(package: Group, changes: Mapping[str, str]) -> list[str]:
+    """What Pyrefly leaves out when it reads dot folders: environments, caches and the folders that hold only installed files, also through the skill links of Claude Code."""
+    record = json.loads(changes.get(SOURCE_FILE, "{}")).get("files", [])
+    installed = {
+        "/".join(name.split("/")[: 1 if name.startswith(".hooks/") else 3])
+        for name in record
+        if name.endswith(".py") and package["path"] == "."
+    }
+    excludes = ["**/.venv/**", "**/node_modules/**", "**/__pycache__/**"]
+    installed |= {
+        name.replace(".agents/", ".claude/", 1)
+        for name in installed
+        if name.startswith(".agents/skills/")
+    }
+    return excludes + [f"{folder}/**" for folder in sorted(installed)]
+
+
+def dot_folder_settings(package: Group, changes: Mapping[str, str]) -> str:
+    """Pyrefly settings that read dot folders in a run by hand, less the folders that hold only installed files."""
+    excludes = dot_folder_excludes(package, changes)
+    lines = "".join(f"    {json.dumps(name)},\n" for name in excludes)
+    return f"{DOT_FOLDERS} = true\nproject-excludes = [\n{lines}]\n"
+
+
+def unread_dot_files(
+    root: Path, group: Group, groups: list[Group], changes: Mapping[str, str]
+) -> tuple[set[Path], str]:
+    """The own files in dot folders that the types gate of a package with no dot folder setting would read with the settings of a new package, and the step that adds them."""
+    commands = [
+        gate["command"] for gate in group["checks"] if gate.get("role") == "types"
+    ]
+    if group.get("language") != "python" or not any(
+        word.startswith("pyrefly") for command in commands for word in command
+    ):
+        return set(), ""
+    directory = (root / group["path"]).resolve()
+    try:
+        file, options = pyrefly_options(directory)
+    except (OSError, ValueError, AttributeError):
+        # The types gate itself reports settings that it cannot read.
+        return set(), ""
+    if not isinstance(options, dict) or {
+        DOT_FOLDERS,
+        DOT_FOLDERS.replace("-", "_"),
+    } & set(options):
+        return set(), ""
+    own = options.get("project-excludes", options.get("project_excludes", []))
+    if not isinstance(own, list):
+        return set(), ""
+    excludes = list(
+        dict.fromkeys([*map(str, own), *dot_folder_excludes(group, changes)])
+    )
+    # The gate hands Pyrefly each file of the sources by name; of a folder that the command names, Pyrefly itself leaves out dot folders.
+    named = [directory / name for name in (*group.get("sources", []), "test", "tests")]
+    named += [
+        directory / word
+        for command in commands
+        for word in command
+        if os.path.isfile(directory / word)
+    ]
+    places = [path.resolve() for path in named if path.exists()]
+    files = {
+        path
+        for path in dot_folder_files(
+            root, group, groups, {"project-excludes": excludes}
+        )
+        if not any(path.is_relative_to(place) for place in places)
+    }
+    name = str(file.relative_to(root.resolve()))
+    where = f"at the top of {name}, before any [table] line"
+    if file.name == "pyproject.toml":
+        where = f"under [tool.pyrefly] in {name}"
+    return files, (
+        f"set {DOT_FOLDERS} = true and project-excludes = {json.dumps(excludes)} {where}"
+    )
+
+
+def unread_dot_files_line(root: Path, groups: list[Group], every: list[Group]) -> str:
+    """The one line of a full check about own tracked files that no types gate reads; empty when there is none, and in the push hook."""
+    if os.environ.get("HARD_ENG_PUSH_REF"):
+        return ""
+    record = root / SOURCE_FILE
+    try:
+        changes = {SOURCE_FILE: record.read_text()} if record.is_file() else {}
+        found = [unread_dot_files(root, group, every, changes) for group in groups]
+    except (OSError, ValueError, AttributeError, TypeError):
+        # Other checks report a record of the installed files that cannot be read.
+        return ""
+    if not any(files for files, _ in found):
+        return ""
+    listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True)
+    top = root.resolve()
+    tracked = {(top / name).resolve() for name in listed.split("\0") if name}
+    counted: set[Path] = set()
+    steps: list[str] = []
+    for files, step in found:
+        if files & tracked:
+            counted |= files & tracked
+            steps.append(step)
+    if not counted:
+        return ""
+    folders: set[str] = set()
+    for path in counted:
+        parts = path.relative_to(top).parts
+        first = next(index for index, part in enumerate(parts) if part[0] == ".")
+        folders.add("/".join(parts[: first + 1]))
+    count, them = f"{len(counted)} own Python files", "them"
+    if len(counted) == 1:
+        count, them = "1 own Python file", "it"
+    return (
+        f"Hard Eng: the types gate skips {count} in dot folders "
+        f"({', '.join(sorted(folders))}). To check {them}, {'; '.join(steps)}."
+    )
 
 
 def configure_python(
@@ -424,6 +639,7 @@ def configure_python(
         changes[name] = (
             content
             + '\n[tool.pyrefly]\npreset = "strict"\ncheck-unannotated-defs = true\n'
+            + dot_folder_settings(package, changes)
         )
     current = test_import_path(directory, package, changes.get(name, content))
     updated = import_configuration(directory, package, current)
@@ -549,4 +765,51 @@ def osv_identity(package: Mapping[str, object], lockfile: object) -> None:
         f"OSV report lists {name} with no version, from {lockfile}. "
         "Update the lockfile with its package manager so that it holds a version, "
         "then run the scan again."
+    )
+
+
+def entry_point_names(directory: Path) -> list[str]:
+    """Functions the project's console scripts call, which vulture cannot see being used."""
+    try:
+        project = tomllib.loads((directory / "pyproject.toml").read_text())["project"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        return []
+    targets = [
+        target
+        for table in ("scripts", "gui-scripts")
+        for target in project.get(table, {}).values()
+        if isinstance(target, str)
+    ]
+    return sorted(
+        {
+            target.split(":")[-1].split("[")[0].split(".")[-1].strip()
+            for target in targets
+        }
+        - {""}
+    )
+
+
+def with_entry_points(command: list[str], directory: Path) -> list[str]:
+    names = entry_point_names(directory)
+    if command[0] != "vulture" or not names:
+        return command
+    return [*command, "--ignore-names", ",".join(names)]
+
+
+def parallel_hint(
+    code: int, tests: bool, command: list[str], report: Path | None = None
+) -> str:
+    """The advice for a failed parallel test run; none when its report holds no failed test."""
+    if code in {0, 5} or not tests or "-n auto" not in " ".join(command):
+        return ""
+    if report is not None:
+        from reports import junit_root
+
+        with suppress(OSError, SyntaxError):
+            tree = junit_root(report)
+            if not (tree.findall(".//failure") or tree.findall(".//error")):
+                return ""
+    return (
+        "\nThese tests ran in parallel (-n auto). If they pass serially, isolate "
+        "the state they share, or set -n 0 in this gate's command."
     )

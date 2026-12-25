@@ -6,19 +6,33 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from claude_files import claude_files
 from gate_config import JsonObject, JsonValue, nonproduction_source, repository_files
-from project_files import GIT_LISTING, keeping
-
-HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,200}")
-FAILED_COMMAND_LINE = re.compile(
-    r"FAIL (\S+?)(?: \(exit \d+;|: [^\n]*; elapsed)(?:[^\n]*? @ (\S+))?"
+from hook_launchers import project_hook
+from project_files import (
+    GIT_LISTING,
+    LEFT_OUT,
+    NIGHTLY_UNCONFIGURED,
+    PROBLEMS_HEADER,
+    keeping,
+    left_out,
+    problem_note,
 )
 
-# The HE Build handoff line, not a quoted or negated mention of it.
+if TYPE_CHECKING:
+    from taken_plans import Again
+
+HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,200}")
+CLAUDE_WRAPPERS = frozenset({"CLAUDE.md", "CLAUDE.local.md"})
+
+UNCHANGED_PASS = "Hard Eng: unchanged since last passing check; not rerun."
 SHIP_CLAIM = re.compile(r"^[*_ ]*Ready for ship[*_]*\s*[—–-]", re.MULTILINE)
 
 
@@ -63,34 +77,13 @@ def configure_instructions(
     instructions = {
         "AGENTS.md": (source / "AGENTS.md").read_text().rstrip(),
     }
-    listed = subprocess.check_output(
-        [
-            "git",
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--",
-            ":(glob)**/CLAUDE.md",
-            ":(glob)**/CLAUDE.local.md",
-            ":(glob,exclude)**/node_modules/**",
-            ":(glob,exclude)**/vendor/**",
-            ":(glob,exclude)**/.venv/**",
-            ":(glob,exclude)**/.dart_tool/**",
-            ":(glob,exclude)**/build/**",
-            ":(glob,exclude).agents/**",
-            ":(glob,exclude).hard-eng/**",
-        ],
-        cwd=root,
-        text=True,
-    ).split("\0")
+    listed = claude_files(root)
     retired: list[str] = []
     replacing: list[str] = []
     for name in sorted(
         name
         for name in {*listed, "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"}
-        if Path(name).name in {"CLAUDE.md", "CLAUDE.local.md"}
-        and replaces_agents(root / name)
+        if Path(name).name in CLAUDE_WRAPPERS and replaces_agents(root / name)
     ):
         path = root / name
         linked = path.is_symlink() and path.resolve() in {
@@ -200,16 +193,7 @@ def project_pre_push(root: Path, hook: Path) -> Path:
                     + (f" (core.hooksPath set in {origin})" if origin else "")
                 )
             owner, hook = common.parent, directory / hook.name
-    shim = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"'
-    if (
-        hook == owner / ".husky/_" / hook.name
-        and not hook.is_symlink()
-        and hook.is_file()
-        and hook.read_text().rstrip("\n") == shim
-        and (hook.parent / "h").is_file()
-    ):
-        return root / ".husky" / hook.name
-    return hook
+    return Path(project_hook(root, owner, hook))
 
 
 def hook_events(agent: str) -> dict[str, str]:
@@ -246,7 +230,12 @@ PREVIEW_HOOK: JsonObject = {
     "matcher": "Artifact",
     "hooks": [{"type": "command", "command": PREVIEW_COMMAND, "timeout": 5}],
 }
-CLAUDE_TOOL_HOOKS = [POLL_HOOK, PREVIEW_HOOK]
+PR_TOOL_HOOK: JsonObject = {
+    "matcher": "mcp__.*pull_request_(create|update)",
+    "hooks": [{"type": "command", "command": POLL_COMMAND, "timeout": 5}],
+}
+QUESTION_HOOK: JsonObject = {**POLL_HOOK, "matcher": "AskUserQuestion"}
+CLAUDE_TOOL_HOOKS = [POLL_HOOK, PR_TOOL_HOOK, PREVIEW_HOOK, QUESTION_HOOK]
 # Its own script: hard-eng.py loads gate_runner, which loads every gate module.
 FAILURE_COMMAND = TOOL_COMMAND.format("failures")
 FAILURE_HOOK: JsonObject = {
@@ -318,30 +307,6 @@ def remove_routine_hooks(current: JsonObject, agent: str, command: str) -> None:
 
 
 CODEX_RULES_FILE = ".codex/rules/hard-eng.rules"
-CODEX_MERGE_GH = "gh|env gh|command gh|xargs gh|exec gh|/opt/homebrew/bin/gh|/usr/local/bin/gh|/usr/bin/gh"
-CODEX_MERGE_PATTERNS = [
-    [*word.split(), "pr", "merge"] for word in CODEX_MERGE_GH.split("|")
-]
-CODEX_MERGE_RULE = "".join(
-    f"prefix_rule(\n    pattern = {json.dumps(pattern)},\n"
-    '    decision = "forbidden",\n'
-    '    justification = "Merge through python3 .hooks/hard-eng.py ship --pr <PR URL> --stage merge",\n)\n'
-    for pattern in CODEX_MERGE_PATTERNS
-)
-
-
-def codex_rule_change(root: Path) -> dict[str, str]:
-    rules = root / CODEX_RULES_FILE
-    if (
-        not rules.is_symlink()
-        and rules.is_file()
-        and rules.resolve() == root.resolve() / CODEX_RULES_FILE
-        and rules.read_text() == CODEX_MERGE_RULE
-    ):
-        return {}
-    return {CODEX_RULES_FILE: CODEX_MERGE_RULE}
-
-
 HOOK_FILES = {
     "claude": ".claude/settings.json",
     "codex": ".codex/hooks.json",
@@ -465,21 +430,32 @@ def session_state(root: Path, payload: JsonObject) -> Path | None:
     return root / ".hard-eng/sessions" / (identifier + ".json")
 
 
+def live_siblings(state: Path) -> list[str]:
+    """Refresh this session's state time, then list the other states written in the last 30 minutes; no file opened."""
+    with suppress(OSError), os.scandir(state.parent) as entries:
+        os.utime(state)
+        late, found = time.time() - 1800, [e for e in entries if e.name[-5:] == ".json"]
+        return [
+            e.path for e in found if e.path != str(state) and e.stat().st_mtime > late
+        ]
+    return []
+
+
 def untracked(root: Path) -> list[str]:
-    return subprocess.check_output(
-        [*GIT_LISTING, "ls-files", "-z", "--others", "--exclude-standard"],
-        cwd=root,
-        text=True,
-    ).split("\0")
+    listing = [*GIT_LISTING, "ls-files", "-z", "--others", "--exclude-standard"]
+    return subprocess.check_output([*listing, *left_out()], cwd=root, text=True).split(
+        "\0"
+    )
 
 
 def dirty_files(
     root: Path, base: str, others: Callable[[], list[str]] | None = None
 ) -> dict[str, str]:
     """Content hash of each file differing from base; absent files hash to ''."""
-    names = subprocess.check_output(
-        ["git", "diff", "--name-only", "-z", base, "--"], cwd=root, text=True
-    ).split("\0")
+    listing = ["git", "diff", "--name-only", "-z", base, "--"]
+    names = subprocess.check_output([*listing, *left_out()], cwd=root, text=True).split(
+        "\0"
+    )
     names += others() if others else untracked(root)
     digests = dict.fromkeys(set(names) - {""}, "")
     for name in digests:
@@ -495,6 +471,7 @@ def gate_status(root: Path) -> str:
     """Say whether `check` can start, so an install never looks active while broken."""
     from gate_config import SOURCE_FILE, load_groups
 
+    failures = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
     try:
         load_groups(root, starting=True)
         status = "Gates: ok."
@@ -502,16 +479,14 @@ def gate_status(root: Path) -> str:
         if error.name != "yaml":
             raise
         status = "Gates: not checked at session start — this python3 has no PyYAML; `check` installs it and runs them."
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        subprocess.SubprocessError,
-    ) as error:
+    except failures as error:
         first, _, rest = str(error).strip().partition("\n")
         more = " (`python3 .hooks/hard-eng.py check` prints the rest)" if rest else ""
         status = "Gates: not runnable — " + " ".join(first.split()) + more
+    if NIGHTLY_UNCONFIGURED[0] is not root and "not runnable" not in status:
+        from project_files import nightly_status
+
+        status += nightly_status(root)
     try:
         pending: list[str] = [
             line[3:]
@@ -546,7 +521,7 @@ def gate_status(root: Path) -> str:
 
 def record_session(root: Path, payload: JsonObject) -> bool:
     """Save the session's Git base before a background update can move HEAD."""
-    from project_files import background, clean_tree
+    from project_files import background, clean_tree, log_size
 
     state = session_state(root, payload)
     if state is None or state.exists():
@@ -559,7 +534,13 @@ def record_session(root: Path, payload: JsonObject) -> bool:
         state.parent.mkdir(parents=True, exist_ok=True)
         others = None if tree[1] else background(lambda: untracked(root), failures)
         dirty = dirty_files(root, tree[0], others) if others else {}
-        state.write_text(json.dumps({"base": tree[0], "dirty": dirty}))
+        saved = {
+            "base": tree[0],
+            "dirty": dirty,
+            "started": time.time(),
+            "log_size": log_size(root),
+        }
+        state.write_text(json.dumps(saved))
     except failures:
         return False
     return True
@@ -584,6 +565,10 @@ def session_context(root: Path, payload: JsonObject) -> str:
 
     if note := restore_note(root):
         messages.append(note)
+    if (state := session_state(root, payload)) and live_siblings(state):
+        from shared_checkout import START_WARNING
+
+        messages.append(START_WARNING)
     messages.append(gates())
     if scan is not None:
         try:
@@ -608,24 +593,23 @@ def session_context(root: Path, payload: JsonObject) -> str:
     return "\n".join(messages)
 
 
-def completion_notice(agent: str | None, output: str) -> JsonObject:
-    """Surface only the runner's explicit plan-stage handoff where supported."""
-    if agent not in {"claude", "codex"}:
-        return {}
-    lines = output.splitlines()
-    if lines and lines[-1].startswith("Hard Eng: ") and " checks passed" in lines[-1]:
-        return {"systemMessage": lines[-1]}
-    return {}
+def integrated_services(root: Path, files: list[Path] | None = None) -> list[str]:
+    import supabase_setup as sb
+    from forge import detect_forge
+    from source_scan import JAVASCRIPT
 
-
-def integrated_services(root: Path) -> list[str]:
     patterns = {
         "Sentry": r"(?:from\s+['\"]@sentry/|require\(['\"]@sentry/|import\s+sentry_sdk|from\s+sentry_sdk\b|package:sentry(?:_flutter)?/)",
         "Appwrite": r"(?:from\s+['\"](?:node-)?appwrite['\"]|require\(['\"](?:node-)?appwrite['\"]|from\s+appwrite\b|import\s+appwrite\b|package:(?:dart_)?appwrite/)",
         "Dart": r"\b(?:import|export)\s+['\"](?:dart:|package:)",
     }
+    suffixes = {".py", ".dart", *JAVASCRIPT}
+    files = repository_files(root) if files is None else files
+    scopes = sb.supabase_deno_alias_scopes(root, files)
     found = {"Trello"} if (root / "trello.json").is_file() else set()
-    for path in repository_files(root):
+    if detect_forge(root) == "gitlab":
+        found.add("GitLab")
+    for path in files:
         relative = path.relative_to(root)
         if nonproduction_source(relative) or {".agents", ".claude", ".hooks"} & set(
             relative.parts
@@ -635,86 +619,26 @@ def integrated_services(root: Path) -> list[str]:
             found.add("Dart")
         if path.name in {"appwrite.json", "appwrite.config.json"}:
             found.add("Appwrite")
-        if path.suffix in {
-            ".py",
-            ".js",
-            ".jsx",
-            ".ts",
-            ".tsx",
-            ".dart",
-            ".mjs",
-            ".cjs",
-        }:
+        if sb.is_supabase_config(relative):
+            found.add("Supabase")
+        if path.suffix in suffixes:
             source = path.read_text(errors="replace")
             found.update(
                 name for name, pattern in patterns.items() if re.search(pattern, source)
             )
+            if sb.uses_supabase(source, path.suffix, sb.deno_aliases_for(path, scopes)):
+                found.add("Supabase")
     return sorted(found)
 
 
-def passed_notice(
-    building: bool, notice: str, agent: str | None, output: str
-) -> JsonObject:
-    if building:
-        return {
-            "systemMessage": "Hard Eng: build in progress; checks pass at Ready. "
-            "Finish needs Complete + `check --plan-stage Complete`."
-        }
-    return {"systemMessage": notice} if notice else completion_notice(agent, output)
+def check_words(base: str, building: bool) -> list[str]:
+    stage = ["--plan-stage", "Ready"] if building else []
+    return ["check", "--quick", "--base", base, *stage]
 
 
-def failure_summary(log: str) -> str:
-    """Failed gate names, then the first failing gate's output from its start."""
-    from debt import bounded, keep_debt_lines
-
-    failures = FAILED_COMMAND_LINE.findall(log)
-    failures = [f for f in failures if f"\nDEBT {f[0]} @ {f[1]}:" not in log]
-    if not failures:
-        return bounded(log, tail=True)
-    named = {p for _, p in failures} - {".", ""}
-    labels = [f"{n} @ {p}" if named else n for n, p in failures]
-    heading = "Failed gates: " + ", ".join(dict.fromkeys(labels)) + "\n"
-    name, package = failures[0]
-    owner = re.escape(f"{package}/" if package else "") or r"(?:\S*/)?"
-    start = re.search(rf"OUTPUT {owner}{re.escape(name)}[^\n]*\n", log)
-    if start is None:
-        return heading + bounded(log, tail=True)
-    body = log[start.end() :]
-    where = f" @ {re.escape(package)}" if package else r"(?: @ \S+)?"
-    finished = re.escape(name) + r"(?: \(exit|:)[^\n]*" + where + r"(?!\S)"
-    end = re.search(rf"(?m)^(?:CHECK|OUTPUT) \S*/\S+|(?:PASS|FAIL) {finished}", body)
-    cut = end.start() if end else len(body)
-    beyond = rf"(?m)^FAIL {re.escape(name)}{where}: (?:findings beyond|\d+ recorded lines are fixed).*\n(?:  .*\n)*"
-    return (
-        heading
-        + bounded(keep_debt_lines(body[:cut], log))
-        + "".join(re.findall(beyond, body[cut:])[:1])
-    )
-
-
-def show_decisions(root: Path, names: list[str], state: Path | None) -> str:
-    """Accepted ADRs matching these files and not yet shown this session; records them as shown."""
-    from plans import matched_decisions
-
-    if state is None or not state.exists():
-        return ""
-    saved = json.loads(state.read_text())
-    shown = saved.get("decisions", [])
-    pending = {
-        name: text
-        for name, text in matched_decisions(root, names).items()
-        if name not in shown
-    }
-    if not pending:
-        return ""
-    state.write_text(json.dumps({**saved, "decisions": [*shown, *pending]}))
-    return (
-        "\nAccepted decisions below apply to changed files; confirm each, fix if not.\n\n"
-        + "\n\n".join(pending.values())
-    )
-
-
-def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
+def run_check(
+    root: Path, base: str, building: bool, look: str = "first", since: int = 0
+) -> tuple[int, str]:
     import tempfile
 
     with tempfile.TemporaryFile() as log:
@@ -732,17 +656,18 @@ def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
             check = subprocess.Popen(
                 [
                     sys.executable,
-                    str(root / ".hooks/hard-eng.py"),
-                    "check",
-                    "--quick",
-                    "--base",
-                    base,
-                    *(["--plan-stage", "Ready"] if building else []),
+                    str(root) + "/.hooks/hard-eng.py",
+                    *check_words(base, building),
+                    "--stop-look",
+                    look,
                 ],
                 cwd=root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                env={**os.environ, "HARD_ENG_STOP_FROM": str(since)}
+                if since or "HARD_ENG_STOP_FROM" in os.environ
+                else None,
             )
             returncode = check.wait(timeout=3500)
         except subprocess.TimeoutExpired:
@@ -754,21 +679,51 @@ def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
             signal.signal(signal.SIGTERM, previous)
         log.seek(0)
         text = log.read().decode("utf-8", errors="replace")
-        return returncode, text if returncode == 0 else failure_summary(text)
+        if PROBLEMS_HEADER in text:
+            text = text.replace(problem_note(root), "")
+        if returncode == 0:
+            return returncode, text
+        from failed_gates import failure_summary
+
+        return returncode, failure_summary(text)
 
 
-def last_pass(state: Path | None) -> JsonValue:
+def last_check(state: Path | None) -> JsonObject:
+    """The session state, which keeps what the last passing check and the last failing check saw."""
     if state is None or not state.exists():
-        return None
+        return {}
     saved = json.loads(state.read_text())
-    return saved.get("verified") if isinstance(saved, dict) else None
+    return saved if isinstance(saved, dict) else {}
 
 
-def remember_pass(state: Path | None, verified: JsonObject) -> None:
-    """Record what the last passing check saw, so an unchanged turn need not rerun it."""
+def remember(state: Path | None, key: str, value: JsonValue) -> None:
+    """Record what the last check saw under `key`, so an unchanged turn need not rerun it."""
     if state is not None and state.exists():
         saved = json.loads(state.read_text())
-        state.write_text(json.dumps({**saved, "verified": verified}))
+        state.write_text(json.dumps({**saved, key: value}))
+
+
+def kept_reply(
+    root: Path, saved: JsonObject, verified: JsonObject
+) -> JsonObject | None:
+    from process_group import lock_time
+    from turn_text import failed_block
+
+    if saved.get("verified") == verified:
+        return with_freshness(root, {"systemMessage": UNCHANGED_PASS})
+    failed = saved.get("failed")
+    if not (
+        isinstance(failed, dict)
+        and failed.get("verified") == verified
+        and lock_time(failed.get("lock")) == failed.get("at")
+    ):
+        return None
+    rerun = " ".join(check_words(str(verified["base"]), verified["building"] is True))
+    return failed_block(
+        str(failed.get("output")),
+        f"\nHard Eng: unchanged since the last failing check; not rerun. Cause fixed with no file edit → run `python3 .hooks/hard-eng.py {rerun}`; the next Stop then checks again.",
+        learning_context("failed verification"),
+    )
 
 
 def saved_session(state: Path | None) -> tuple[str, JsonObject]:
@@ -785,8 +740,8 @@ def saved_session(state: Path | None) -> tuple[str, JsonObject]:
     return base, before
 
 
-def session_scope(root: Path, base: str, recorded: bool = True) -> tuple[str, str]:
-    """Commits already on a remote passed pre-push and are not this session's change; the commit of HEAD comes with the base."""
+def session_scope(root: Path, base: str, recorded: bool = True) -> tuple[str, str, str]:
+    """Commits already on a remote passed pre-push and are not this session's change; the commit of HEAD comes with the base, and the newest pushed commit when the branch no longer holds the base."""
     listing = ["rev-list", "--first-parent", "--parents", "HEAD", "--not", "--remotes"]
     unpushed = subprocess.check_output(
         ["git", *listing], cwd=root, text=True
@@ -802,9 +757,9 @@ def session_scope(root: Path, base: str, recorded: bool = True) -> tuple[str, st
             text=True,
         ).stdout.strip()
     if not point or point == base:
-        return base, head
+        return base, head, ""
     if not recorded:
-        return point, head
+        return point, head, ""
     older = subprocess.run(
         ["git", "merge-base", "--is-ancestor", point, base],
         cwd=root,
@@ -813,7 +768,10 @@ def session_scope(root: Path, base: str, recorded: bool = True) -> tuple[str, st
     )
     if older.returncode > 1:
         raise subprocess.SubprocessError(f"Git cannot read the session base {base}")
-    return (base if older.returncode == 0 else point), head
+    if older.returncode:
+        return point, head, ""
+    held = any(line.split()[0] == base for line in unpushed)
+    return base, head, "" if held else point
 
 
 def with_freshness(root: Path, output: JsonObject) -> JsonObject:
@@ -826,23 +784,51 @@ def with_freshness(root: Path, output: JsonObject) -> JsonObject:
     return {**output, "systemMessage": f"{shown}\n{note}" if shown else note}
 
 
-def unchanged_notice(root: Path, notice: str) -> JsonObject:
-    message = (
-        f"{notice}. Planning-only; no code checks run."
-        if notice
-        else "No changes since session base; no code checks run."
+def unchanged_notice(root: Path, notice: str, again: "Again | None") -> JsonObject:
+    from turn_text import gates_said
+
+    message = f"No changes since session base in {root}, so {gates_said(again)}."
+    if again:
+        message = f"No changes of this branch since session base in {root}, only plans that it took unchanged; {gates_said(again)}."
+    message += " Edits in another folder or clone are not checked here."
+    return with_freshness(
+        root, {"systemMessage": f"{notice}. {message}" if notice else message}
     )
-    return with_freshness(root, {"systemMessage": message})
 
 
 @keeping("listings")
 def completion(root: Path, payload: JsonObject, agent: str | None = None) -> JsonObject:
+    from settings_merge import paused_turn
+    from turn_text import with_turn_problems
+
+    if (output := paused_turn(payload)) == {}:
+        return output
+    if output is None:
+        seen: list[tuple[str, list[str], str]] = []
+        try:
+            output = checked_session(root, payload, agent, seen)
+            session = seen[-1] if seen else None
+            output = with_turn_problems(payload, output, root, session)
+        finally:
+            LEFT_OUT.clear()
+    if not (note := problem_note(root)):
+        return output
+    note, shown = note.rstrip("\n"), output.get("systemMessage")
+    return {**output, "systemMessage": f"{shown}\n{note}" if shown else note}
+
+
+def checked_session(
+    root: Path,
+    payload: JsonObject,
+    agent: str | None,
+    seen: list[tuple[str, list[str], str]],
+    again: "Again | None" = None,
+) -> JsonObject:
     from plans import planning_feedback, planning_only
     from project_files import background
-    from settings_merge import paused_turn
+    from settings_merge import compared_with, planning_clear, planning_hold
+    from turn_text import gates_said, pushed_files
 
-    if (paused := paused_turn(payload)) is not None:
-        return paused
     state = session_state(root, payload)
     recorded = state is not None and state.exists()
     base, before = saved_session(state)
@@ -855,36 +841,41 @@ def completion(root: Path, payload: JsonObject, agent: str | None = None) -> Jso
             base = subprocess.check_output(
                 ["git", *verify], cwd=root, text=True
             ).strip()
-        base, head = session_scope(root, base, recorded)
+        (base, head, point), start = session_scope(root, base, recorded), base
         current = dirty_files(root, base, others)
-        changed = "".join(
-            f"{name}\n"
-            for name, digest in current.items()
-            if before.get(name) != digest
-        )
-        notice, unfinished = planning_feedback(root, set(changed.splitlines()))
+        if again:
+            again.require_same(current)
+        names = [name for name, digest in current.items() if before.get(name) != digest]
+        if recorded and state and (siblings := live_siblings(state)):
+            from shared_checkout import later_notice
+
+            new = set(others()) - set(before)
+            if note := later_notice(state, siblings, names, new):
+                return with_freshness(root, {"systemMessage": note})
+        seen.append((base, names, start if recorded else base))
+        pushed = pushed_files(root, seen[-1])
+        notice, unfinished = planning_feedback(root, set(names), pushed)
         if unfinished:
-            return {
-                "decision": "block",
-                "systemMessage": notice,
-                "reason": notice
-                + ". Only authorized planning/verification; ask real blockers. No authority to implement, expand scope or edit read-only work → report + stop.",
-            }
-        if not changed.strip() and recorded:
-            return unchanged_notice(root, notice)
-        if notice and planning_only(root, set(changed.splitlines())):
-            return with_freshness(
-                root,
-                {"systemMessage": notice + ". Planning-only; no code checks run."},
-            )
+            only = planning_only(root, set(names))
+            held = planning_hold(state, notice, (base, current), only, bool(again))
+            shown = again.refused(str(held.get("reason"))) if again else held
+            return shown if "decision" in held else with_freshness(root, held)
+        planning_clear(state)
+        if not names and (recorded or notice):
+            return unchanged_notice(root, notice, again)
+        if notice and planning_only(root, set(names)):
+            words = f"{notice}. Planning-only; {gates_said(again)}."
+            return with_freshness(root, {"systemMessage": words})
         tip = None if any(others()) else head
-        return checked_changes(
-            root, payload, state, agent, (base, current, changed, notice, tip)
-        )
+        base = compared_with(root, base, point, others())
+        scope = (base, current, names, notice, tip)
+        return checked_changes(root, payload, state, agent, scope, seen, again)
     except failures as error:
+        if again:
+            raise
         return {
             "decision": "block",
-            "reason": f"Verification could not run: {error}. Report it; repair only within the authorized task. No new authority.",
+            "reason": f"Verification could not run: {str(error).rstrip('. ')}. Report it; repair only within the authorized task. No new authority.",
         }
 
 
@@ -893,69 +884,76 @@ def checked_changes(
     payload: JsonObject,
     state: Path | None,
     agent: str | None,
-    scope: tuple[str, dict[str, str], str, str, str | None],
+    scope: tuple[str, dict[str, str], list[str], str, str | None],
+    seen: list[tuple[str, list[str], str]],
+    again: "Again | None",
 ) -> JsonObject:
     """Run the check on the session's changes; a split keeps Semgrep's taint analysis bounded."""
-    from plans import QUICK_PASS, SMALL_SIZE, build_in_progress
-    from process_group import covering_minutes, lock_and_pass, passed_note
+    from plans import build_in_progress
+    from process_group import covering_minutes, lock_and_pass, lock_time, passed_note
+    from turn_text import (
+        failed_block,
+        held_elsewhere,
+        last_message,
+        passed_notice,
+        run_looks,
+        show_decisions,
+    )
 
     base, current, changed, notice, tip = scope
-    claim = str(
-        payload.get(
-            "last_assistant_message",
-            payload.get("lastAssistantMessage", payload.get("finalModelOutput")),
-        )
-    )
     # HE Build keeps a plan Ready until its final gate; only its handoff needs Complete.
-    building = not SHIP_CLAIM.search(claim) and build_in_progress(
-        root, set(changed.splitlines())
+    building = not SHIP_CLAIM.search(last_message(payload)) and build_in_progress(
+        root, set(changed)
     )
     verified: JsonObject = {
         "base": base,
         "files": dict(current),
         "building": building,
     }
-    if last_pass(state) == verified:
-        return with_freshness(
-            root,
-            {
-                "systemMessage": "Hard Eng: unchanged since last passing check; not rerun."
-            },
-        )
-    held, passed = lock_and_pass(root)
+    saved = last_check(state)
+    if saved and not again and (kept := kept_reply(root, saved, verified)):
+        return kept
+    held, passed, lock = lock_and_pass(root)
     if held:
-        step = "check --plan-stage Ready" if building else "check"
-        return {
-            "decision": "block",
-            "reason": f"Hard Eng: another Hard Eng check holds this checkout's lock, so this turn's changes are not checked; that check may predate your last edits. You started it after your last edit → read its exit notice + fix its findings. Else → start `python3 .hooks/hard-eng.py {step}` in the background (it waits its turn) + read its exit notice. Don't claim done.",
-        }
+        return again.stop() if again else held_elsewhere(building)
     covered = None if building else covering_minutes(root, passed, tip, base)
     if covered is None:
-        returncode, output = run_check(root, base, building)
+        run = partial(run_check, root, base, building)
+        look = partial(checked_session, root, payload, agent, seen)
+        turn = (current, saved, seen, look)
+        result = run_looks(root, run, turn, again)
+        if isinstance(result, dict):
+            return result
+        returncode, output = result
     else:
         returncode, output, notice = 0, "", notice or passed_note(*covered)
-    if SMALL_SIZE in output:
-        building, notice = False, QUICK_PASS
-    decisions = show_decisions(root, changed.splitlines(), state)
+    decisions = show_decisions(root, changed, state)
     if returncode == 0:
         if state is not None and not state.exists():
             # A session that began outside this project passes once, then compares later turns.
             state.parent.mkdir(parents=True, exist_ok=True)
             state.write_text(json.dumps({"base": base, "dirty": {}}))
-        remember_pass(state, verified)
+        if not again:
+            # The answer without the taken plans holds for this branch alone, and a branch can change with no file.
+            remember(state, "verified", verified)
         if decisions:
             return {"decision": "block", "reason": decisions.strip()}
         return with_freshness(root, passed_notice(building, notice, agent, output))
     from failures import repeat_note
 
-    return {
-        "decision": "block",
-        "reason": output.rstrip("\n")
-        + decisions
-        + repeat_note(root, output)
-        + "\n\nVerification failed; don't claim done. Fix every finding (unrelated too) as its own commit, then reverify. Edits/commits not allowed → report + stop. "
-        + learning_context("failed verification"),
-    }
+    if saved and output.startswith("Failed gates: "):
+        remember(
+            state,
+            "failed",
+            {
+                "verified": verified,
+                "output": output,
+                "lock": lock,
+                "at": lock_time(lock),
+            },
+        )
+    notes = decisions + repeat_note(root, output)
+    return failed_block(output, notes, learning_context("failed verification"))
 
 
 def handle_event(root: Path, event: str, agent: str) -> int:
@@ -972,7 +970,9 @@ def handle_event(root: Path, event: str, agent: str) -> int:
         elif agent == "agy" and payload.get("parentConversationId"):
             output = {"injectSteps": []}
         else:
-            message = session_context(root, payload)
+            from models import session_note
+
+            message = session_context(root, payload) + session_note(root, agent)
             # Codex loads AGENTS.override.md natively; Claude and Antigravity load AGENTS.md.
             if agent in {"claude", "agy"} and (root / "AGENTS.override.md").is_file():
                 message += "\nProject rules also in AGENTS.override.md → read it now + follow it."

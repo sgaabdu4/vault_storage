@@ -4,44 +4,42 @@ Installed agent skills under .agents/ are vendored tooling and are not checked.
 """
 
 import codecs
-import io
 import os
 import re
 import subprocess
 import tokenize
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from gate_config import (
-    ALL_ZERO_OBJECT_ID,
-    changed_files,
-    initial_point,
-)
-from generated_marks import generated_sources
+from gate_config import ALL_ZERO_OBJECT_ID, changed_files, initial_point
+from generated_marks import RECORD, generated_sources, record_skip
 from plans import _is_test as is_test_path
 from plans import default_branch_point
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, UNOWNED, instruction_lint, left_out
 from source_scan import (
+    HASH,
     JAVASCRIPT,
     SLASH,
-    code_without_comments,
     comment_spans,
+    has_home_root,
+    home_diff_headers,
     literal_free_lines,
+    python_marks,
+    shell_code,
     string_end,
-    without_literals,
 )
 from workflow_blocking import hard_eng_workflow, workflow_hits
 
 DIRECTIVE_PAIR = re.compile(r"([\w-]+)=(\S*)")
 DISABLED_CALL = re.compile(r"\.disabled\(")
 QUOTE_OR_BACKSLASH = re.compile(r"[\\'\"]")
-UI_SUFFIXES = (
-    ".css",
-    ".scss",
-    ".less",
-    ".html",
-    ".vue",
-    ".svelte",
-    ".astro",
+FLUTTER_PLATFORM_FILES = (
+    "AndroidManifest.xml",
+    "Info.plist",
+    "runner/my_application.cc",
+    "runner/main.cpp",
+)
+UI_SUFFIXES = (".css", ".scss", ".less", ".html", ".vue", ".svelte", ".astro") + (
     ".jsx",
     ".tsx",
     ".js",
@@ -62,21 +60,58 @@ UI_MARKS = (
     "Color(.displayP3",
     "colorLiteral",
 )
+FONT_MARKS = ("font-family", "font-[", "fontFamily", "GoogleFonts", "font/google")
+DRAG_MARKS = (
+    "pointermove",
+    "PointerMove",
+    "mousemove",
+    "MouseMove",
+    "touchmove",
+    "TouchMove",
+    "touch-action",
+    "touchAction",
+    "touch-none",
+    "scroll-behavior",
+    "scrollBehavior",
+    "scroll-smooth",
+    "DragUpdate",
+    "onPanUpdate",
+    "MoveUpdate",
+    "DragTarget",
+    "raggable",
+    "NodeRef",
+    "useSortable",
+    "useSensors(",
+    "cdkDrag",
+    "dndzone",
+    "Reorderable",
+    "<input",
+    "<textarea",
+    "Input",
+    "TextField",
+    "TextArea",
+    "Textarea",
+    "TextFormField(",
+    "ontenteditable",
+    "ontentEditable",
+)
+UI_TOKEN_MARK = re.compile(
+    r"text-|bg-|border-|ring-|fill-|stroke-|@theme|@font-face|--text-|font-weight|@import"
+)
 TEST_ATTRIBUTE = re.compile(r"@(?:Test|Suite)\s*\(")
 DIFF_HUNK_HEADER = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))?")
 WALL_SUFFIXES = (".tsx", ".jsx", "hard-eng.gates.json")
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"')
 
-HASH = {".py", ".pyi", ".sh", ".bash", ".zsh"}
-DIRECTIVE = re.compile(
+DIRECTIVE = (
     r"^(#!|#\s*-\*-|//\s*ignore(_for_file)?:|///\s*<reference|//go:|//\s*\+build"
     r"|//\s*#(region|endregion))|(eslint|prettier|biome|jscpd|istanbul|c8|coverage)[-:]"
-    r"|@ts-|noqa|type:\s*ignore|pyright:|pylint:|mypy:|pragma|fmt:\s*(off|on|skip)"
+    r"|@ts-|deno-(?:lint|fmt)-ignore|noqa|type:\s*ignore|pyright:|pylint:|mypy:|pragma|fmt:\s*(off|on|skip)"
     r"|isort:|shellcheck|nolint|NOSONAR|nosemgrep|nosec"
 )
 # Delimiters, blank comment lines, JSDoc type tags and rustdoc section headings carry no narration.
 NEUTRAL = re.compile(
-    DIRECTIVE.pattern
+    DIRECTIVE
     + r"|^(/\*+|\*+/|/\*+\s*\*+/|\*|/{2,}!?|#+)$"
     + r"|^(/\*+|\*|/{2,})\s*@(param|arg|argument|returns?|type|typedef|template|property"
     + r"|prop|callback|satisfies|import|overload|this|enum|extends|augments|implements)\b"
@@ -86,16 +121,14 @@ NEUTRAL = re.compile(
 
 def python_comment_lines(text: str, trailing: bool = False) -> dict[int, str] | None:
     """Full-line comments by tokenizer, so `#` inside strings is not a comment; trailing adds comments after code."""
-    try:
-        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
-        return {
-            token.start[0]: token.string
-            for token in tokens
-            if token.type == tokenize.COMMENT
-            and (trailing or token.line.strip().startswith("#"))
-        }
-    except (tokenize.TokenError, SyntaxError):
+    marks, whole = python_marks(text)
+    if not whole:
         return None
+    return {
+        mark.line: mark.string
+        for mark in marks
+        if mark.kind == tokenize.COMMENT and (trailing or mark.alone)
+    }
 
 
 ARITHMETIC = re.compile(r"\$?\(\(.*?\)\)")
@@ -117,29 +150,12 @@ def slash_comment_lines(
     return found
 
 
-def shell_code(line: str, quote: str | None) -> tuple[str, set[int], str | None]:
-    """The line before any comment, its quoted positions and the quote still open."""
-    code, quoted, escaped = "", set(), False
-    for character in line:
-        if quote is None and character == "#" and (not code or code[-1].isspace()):
-            break
-        if escaped:
-            escaped = False
-        elif character == "\\" and quote != "'":
-            escaped = True
-        elif character in "\"'" and quote in {None, character}:
-            quote = None if quote else character
-        if quote is not None:
-            quoted.add(len(code))
-        code += character
-    return code, quoted, quote
-
-
 def hash_comment_lines(lines: list[str], trailing: bool = False) -> dict[int, str]:
     """Full-line `#` comments outside shell strings and heredocs; trailing adds comments after a command."""
     found: dict[int, str] = {}
     heredocs: list[tuple[str, bool]] = []
     quote: str | None = None
+    subshells: list[str | None] = []
     for number, line in enumerate(lines, 1):
         if heredocs:
             delimiter, tabs = heredocs[0]
@@ -149,7 +165,7 @@ def hash_comment_lines(lines: list[str], trailing: bool = False) -> dict[int, st
         if quote is None and line.lstrip().startswith("#"):
             found[number] = line
             continue
-        code, quoted, quote = shell_code(line, quote)
+        code, quoted, quote = shell_code(line, quote, subshells)
         if trailing and len(code) < len(line):
             found[number] = line[len(code) :]
         quoted |= {i for m in ARITHMETIC.finditer(code) for i in range(*m.span())}
@@ -178,19 +194,17 @@ def comment_map(path: Path, text: str, trailing: bool = False) -> dict[int, str]
 def comment_blocks(path: Path, text: str | None = None) -> list[tuple[int, int, int]]:
     """(first narration line, narration lines, last line) of each block with more than one."""
     text = path.read_text(errors="replace") if text is None else text
-    lines = text.splitlines()
     comments = comment_map(path, text)
     blocks: list[tuple[int, int, int]] = []
     start, length, last = 0, 0, 0
-    for number in range(1, len(lines) + 2):
-        if number in comments:
-            if not NEUTRAL.search(comments[number].strip()):
-                start, length = (start, length + 1) if length else (number, 1)
-            last = number if length else last
-            continue
-        if length > 1:
-            blocks.append((start, length, last))
-        length = 0
+    for number in sorted(comments):
+        if not NEUTRAL.search(comments[number].strip()):
+            start, length = (start, length + 1) if length else (number, 1)
+        last = number if length else last
+        if number + 1 not in comments:
+            if length > 1 and number <= len(text.splitlines()):
+                blocks.append((start, length, last))
+            length = 0
     return blocks
 
 
@@ -242,7 +256,7 @@ def validate_comments(root: Path, base: str | None) -> None:
         raise ValueError(comment_refusal(found))
 
 
-PYTHON_OFF = re.compile(
+PYTHON_OFF = (
     r"#\s*((?:(?:ruff|flake8)\s*:\s*)?(?i:noqa)|type:\s*ignore|pyrefly:\s*ignore"
     r"|pyright:\s*ignore|pyre-(?:ignore|fixme)|pylint:\s*disable"
     r"|ruff:\s*(?:file-ignore|ignore|disable)\["
@@ -251,34 +265,49 @@ PYTHON_OFF = re.compile(
     r"|^\s*@skip(If|Unless)?\(|^__test__\s*=\s*False\b|\braise\s+SkipTest\b"
     r"|^\s*from\s+pytest\s+import\s[^#]*?\b(skip|xfail|importorskip)\b"
 )
-SCRIPT_OFF = re.compile(
-    r"eslint-disable|@ts-(ignore|expect-error|nocheck)|biome-ignore"
+SCRIPT_OFF = (
+    r"eslint-disable|@ts-(ignore|expect-error|nocheck)|biome-ignore|deno-(?:lint|fmt|coverage)-ignore(?:-(?:file|start|stop))?"
     r"|(?:^\s*(?:\*(?=\s))?\s*|(?://|/\*+(?:\s+\*(?=\s))?)\s*)fallow-override-threshold-next-line\b[\s,]+max(?:Cyclomatic|Cognitive|Crap|UnitSize)\s*="
-    r"|\b(it|test|describe|suite)(?:\.(?:concurrent|sequential|shuffle))*\.(skip|only|fixme|todo|fail|failing|fails|if|runIf)(If)?(?:[.(]|\b)"
-    r"|\b(xit|xtest|xdescribe|fit|fdescribe)\("
+    r"|\b(it|test|describe|suite)(?:\.(?:concurrent|sequential|shuffle))*\.(skip|ignore|only|fixme|todo|fail|failing|fails|if|runIf)(If)?(?:[.(]|\b)"
+    r"|\bDeno\.test\.(?:ignore|only)\b|\b(xit|xtest|xdescribe|fit|fdescribe)\("
 )
-DART_OFF = re.compile(r"//\s*ignore(_for_file)?:|@Skip\(")
-SWIFT_OFF = re.compile(
+DART_OFF = r"//\s*ignore(_for_file)?:|@Skip\("
+SWIFT_OFF = (
     r"swift-format-ignore|\bXCTSkip|<(Skipped|Selected)Tests>"
     r'|"(skipped|selected)Tests"|\bskipped\s*=\s*"YES"|\.enabled\(if:\s*false\)'
 )
-RUST_OFF = re.compile(
+RUST_OFF = (
     r"#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*ignore\b"
     r"|\brustfmt\s*::\s*skip\b"
 )
-RUST_CFG_ATTR = re.compile(
-    r"#\s*!?\s*\[\s*cfg_attr\s*\([^\]]*?\b(?:(?:allow|expect)\s*\(|ignore\b)"
-    r"|#\s*!?\s*\[\s*cfg(?:_attr)?\s*\([^\]]*?\bnot\s*\(\s*clippy\s*\)"
-)
+SWITCH_OFF_FORMS = {
+    **dict.fromkeys(JAVASCRIPT, SCRIPT_OFF),
+    **dict.fromkeys((".swift", ".xcscheme", ".xctestplan"), SWIFT_OFF),
+    ".py": PYTHON_OFF,
+    ".dart": DART_OFF,
+    ".rs": RUST_OFF,
+}
 TEST_OFF = {
     ".dart": r"\b(skip|solo):(?=\s*(?!false\b)\S)",
     **dict.fromkeys(JAVASCRIPT, r"\bskip:\s*(true\b|['\"`])|\bonly:\s*true\b"),
+}
+SWITCH_OFF_WORDS = {
+    **dict.fromkeys(
+        JAVASCRIPT,
+        ("disable", "ignore", "@ts-", "fallow-override", "skip", "only", "fixme")
+        + ("todo", ".fail", ".if", ".runif", "xit(", "xtest(", "xdescribe(")
+        + ("fit(", "fdescribe("),
+    ),
+    ".py": ("noqa", "ignore", "fixme", "disable", "isort:", "fmt:", "skip", "xfail")
+    + ("expectedfailure", "pragma:", "__test__"),
+    ".dart": ("ignore", "skip", "solo:"),
 }
 SECURITY_OFF = re.compile(
     r"\bno(semgrep|sem)\b|gitleaks:allow|jscpd:ignore|fallow-ignore"
     r"|shellcheck\s+(?:[\w-]+=\S+\s+)*(?:(?:disable|shell)=|source=\S*)|zizmor:\s*ignore|coverage:ignore-",
     re.IGNORECASE,
 )
+SECURITY_WORDS = ("nosem", "gitleaks:allow", "ignore", "shellcheck")
 RAW_OFF = {
     ".py": re.compile(
         r"#\s*(?:pragma:\s*no cover|(?:(?:ruff|flake8)\s*:\s*)?(?i:noqa)"
@@ -290,7 +319,6 @@ RAW_OFF = {
 }
 RETRY_WORDS = ("retry", "Retry", "retries", "rerun", "flaky")
 SCAN_IGNORES = {".gitleaksignore", ".semgrepignore", ".gitleaks.toml"}
-UNOWNED = (".hooks/", ".agents/", ".claude/")
 
 
 def disabled_traits(text: str) -> set[int]:
@@ -351,49 +379,43 @@ def disabled_classes(root: Path, name: str, added: list[tuple[int, str]]) -> lis
 def off_hit(pattern: re.Pattern[str], text: str, in_test: bool) -> re.Match[str] | None:
     """The first match, leaving out a skip name used as a bare value outside a test file."""
     for hit in pattern.finditer(text):
-        bare = pattern is SCRIPT_OFF and hit[2] and hit[0][-1:] not in "(."
+        bare = pattern.pattern == SCRIPT_OFF and hit[2] and hit[0][-1:] not in "(."
         if in_test or not bare:
             return hit
     return None
 
 
-def marks_in_file(root: Path, name: str, added: list[tuple[int, str]]) -> list[str]:
-    """Switch-offs that only the whole file shows: Swift traits and Python test classes."""
-    if name.endswith(".py"):
-        marked = any("__test__" in text for _, text in added)
+def marks_in_file(
+    root: Path, name: str, added: list[tuple[int, str]], verb: str = "adds"
+) -> list[str]:
+    """Switch-offs that only the whole file shows: Swift traits, Python classes, and Deno test skips."""
+    if name.endswith(".py") and (root / name).is_file():
         return (
             disabled_classes(root, name, added)
-            if marked and (root / name).is_file()
+            if any("__test__" in t for _, t in added)
             else []
         )
-    if not name.endswith(".swift") or not (root / name).is_file():
-        return []
-    traits = disabled_traits((root / name).read_text(errors="replace"))
-    return [
-        f"{name}:{number} adds '.disabled('" for number, _ in added if number in traits
-    ]
+    if name.endswith(".swift") and (root / name).is_file():
+        traits = disabled_traits((root / name).read_text(errors="replace"))
+        return [f"{name}:{n} {verb} '.disabled('" for n, _ in added if n in traits]
+    if Path(name).suffix in JAVASCRIPT:
+        from deno_setup import deno_test_switch_offs
+
+        return deno_test_switch_offs(root, name, added, verb)
+    return []
 
 
-def switch_off_pattern(name: str) -> re.Pattern[str] | None:
-    suffix = Path(name).suffix
-    if suffix == ".py":
-        return PYTHON_OFF
-    if suffix == ".dart":
-        return DART_OFF
-    if suffix in {".swift", ".xcscheme", ".xctestplan"}:
-        return SWIFT_OFF
-    if suffix == ".rs":
-        return RUST_OFF
-    return SCRIPT_OFF if suffix in JAVASCRIPT else None
+def switch_off_form(name: str) -> str | None:
+    return SWITCH_OFF_FORMS.get(Path(name).suffix)
 
 
 def pattern_switch_offs(
     root: Path, name: str, lines: list[tuple[int, str]], verb: str
 ) -> list[str]:
     """Suppressions, skips and focus marks in the lines of one source file."""
-    pattern = switch_off_pattern(name)
-    if pattern is None:
+    if (form := switch_off_form(name)) is None:
         return []
+    pattern = re.compile(form)
     in_test = is_test_path(PurePosixPath(name))
     tested = in_test and TEST_OFF.get(Path(name).suffix)
 
@@ -404,9 +426,11 @@ def pattern_switch_offs(
 
     raw = RAW_OFF.get(Path(name).suffix)
     code = literal_free_lines(root, name)
-    wrapped = (
-        rust_cfg_attr_hits(root, name, lines, verb) if name.endswith(".rs") else []
-    )
+    wrapped: list[str] = []
+    if name.endswith(".rs"):
+        from rust_switch_offs import rust_cfg_attr_hits
+
+        wrapped = rust_cfg_attr_hits(root, name, lines, verb)
     found = []
 
     def masked(number: int, text: str) -> re.Match[str] | None:
@@ -416,28 +440,9 @@ def pattern_switch_offs(
     for number, text in lines:
         if hit := (raw.search(text) if raw else None) or masked(number, text):
             found.append(f"{name}:{number} {verb} {hit[0].strip()!r}")
-    return found + wrapped + marks_in_file(root, name, lines)
+    from deno_test_guards import dedup_switch_offs as dedup
 
-
-def rust_cfg_attr_hits(
-    root: Path, name: str, lines: list[tuple[int, str]], verb: str
-) -> list[str]:
-    """A `cfg_attr` that allows or ignores, or a `cfg` or `cfg_attr` that holds `not(clippy)`, read as Rust reads it: across lines, outside comments and strings."""
-    try:
-        raw = (root / name).read_text(errors="replace")
-    except OSError:
-        return []
-    if "cfg" not in raw:
-        return []
-    masked = without_literals(name, code_without_comments(raw, ".rs"))
-    wanted = {number for number, _ in lines}
-    found = []
-    for hit in RUST_CFG_ATTR.finditer(masked):
-        first = masked.count("\n", 0, hit.start()) + 1
-        last = first + hit[0].count("\n")
-        if wanted.intersection(range(first, last + 1)):
-            found.append(f"{name}:{first} {verb} {' '.join(hit[0].split())!r}")
-    return found
+    return found + wrapped + dedup(found, marks_in_file(root, name, lines, verb))
 
 
 SWITCH_OFF_HEADER = (
@@ -459,8 +464,7 @@ def diff_base(root: Path, base: str) -> tuple[str, bool]:
         capture_output=True,
         check=False,
     )
-    unborn = base == "HEAD" and head.returncode == 1
-    if unborn or ALL_ZERO_OBJECT_ID.fullmatch(base):
+    if (base == "HEAD" and head.returncode == 1) or ALL_ZERO_OBJECT_ID.fullmatch(base):
         return initial_point(root)
     return base, False
 
@@ -486,17 +490,63 @@ DIFF = (
 )
 
 
+QUOTED_DIFF = re.compile(r'^diff --git ("a/(?:\\.|[^"\\])*") ("b/(?:\\.|[^"\\])*")$')
+
+
+def _unquote_path(token: str) -> str:
+    if len(token) > 1 and token[0] == token[-1] == '"':
+        return codecs.escape_decode(token[1:-1].encode())[0].decode(errors="replace")
+    return token
+
+
+type ChangedLines = tuple[
+    dict[str, list[tuple[int, str]]], dict[str, list[tuple[int, str]]]
+]
+
+
+def _diff_header_paths(line: str) -> tuple[str, ...]:
+    if line.startswith(("rename from ", "rename to ")):
+        return (_unquote_path(line.split(" ", 2)[2]),)
+    if quoted := QUOTED_DIFF.match(line):
+        return (header_path(quoted[1]), header_path(quoted[2]))
+    if not line.startswith("diff --git a/"):
+        return ()
+    rest = line.removeprefix("diff --git a/")
+    half = (len(rest) - 3) // 2
+    same = len(rest) >= 5 and len(rest) % 2 == 1 and rest[half : half + 3] == " b/"
+    return (rest[:half],) if same and rest[:half] == rest[half + 3 :] else ()
+
+
+def _note_gone(
+    line: str, header: tuple[str, ...], gone: dict[str, str], born: set[str] | None
+) -> None:
+    if line.startswith("deleted file mode ") and header:
+        gone[header[0]] = ""
+    elif line.startswith("new file mode ") and header and born is not None:
+        born.add(header[-1])
+    elif line.startswith("rename from "):
+        gone[_unquote_path(line[12:])] = ""
+    elif line.startswith("rename to ") and gone:
+        gone[next(reversed(gone))] = _unquote_path(line[10:])
+
+
 def changed_lines(
-    diff: str, joins: dict[str, list[int]] | None = None
-) -> tuple[dict[str, list[tuple[int, str]]], dict[str, list[tuple[int, str]]]]:
-    """Added and removed (line number, text) pairs per file of a zero-context diff."""
+    diff: str,
+    joins: dict[str, list[int]] | None = None,
+    files: set[str] | None = None,
+    gone: dict[str, str] | None = None,
+    born: set[str] | None = None,
+) -> ChangedLines:
+    """Added and removed (line number, text) pairs per file of a zero-context diff; `gone` maps each path the diff deletes to "" and each path it renames to its new path, and `born` gets each path the diff adds."""
     added: dict[str, list[tuple[int, str]]] = {}
     removed: dict[str, list[tuple[int, str]]] = {}
     name, old, new, in_hunk = "", 0, 0, False
+    header: tuple[str, ...] = ()
     for line in diff.splitlines():
         hunk = DIFF_HUNK_HEADER.match(line)
         if line.startswith("diff --git "):
             in_hunk = False
+            header = _diff_header_paths(line) if gone is not None else header
         elif hunk:
             old, new, in_hunk = int(hunk[1]), int(hunk[2]), True
             if joins is not None and hunk[3] == "0":
@@ -513,189 +563,44 @@ def changed_lines(
             and line[4:] != "/dev/null"
         ):
             name = header_path(line[4:])
+        elif not in_hunk and gone is not None:
+            _note_gone(line, header, gone, born)
+        if files is not None and not in_hunk:
+            files.update(_diff_header_paths(line))
     return added, removed
 
 
 def diff_lines(
-    root: Path, base: str, joins: dict[str, list[int]] | None = None
-) -> tuple[dict[str, list[tuple[int, str]]], dict[str, list[tuple[int, str]]]]:
+    root: Path,
+    base: str,
+    joins: dict[str, list[int]] | None = None,
+    files: set[str] | None = None,
+    gone: dict[str, str] | None = None,
+    home_files: set[str] | None = None,
+) -> ChangedLines:
     """Added and removed (line number, text) pairs per file; untracked files count as added."""
     diff = subprocess.check_output(
-        [*DIFF, base, "--"], cwd=root, text=True, errors="replace"
+        [*DIFF, "-M", base, "--", *left_out()], cwd=root, text=True, errors="replace"
     )
-    added, removed = changed_lines(diff, joins)
-    untracked = subprocess.check_output(
-        [*GIT_LISTING, "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=root,
-        text=True,
-    )
+    added, removed = changed_lines(diff, joins, files, gone)
+    if home_files is not None:
+        home_files.update(map(header_path, home_diff_headers(diff)))
+    others = [*GIT_LISTING, "ls-files", "--others", "--exclude-standard", "-z"]
+    untracked = subprocess.check_output([*others, *left_out()], cwd=root, text=True)
     for other in filter(None, untracked.split("\0")):
+        if files is not None:
+            files.add(other)
         if (root / other).is_symlink():
-            added[other] = [(1, os.readlink(root / other))]
+            text = os.readlink(root / other)
+            added[other] = [(1, text)]
         elif (root / other).is_file():
             text = (root / other).read_text(errors="replace")
             added[other] = list(enumerate(text.splitlines(), 1))
-    return added, removed
-
-
-def assertion_lines(name: str, lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    words = (
-        ("assert",)
-        if name.endswith(".py")
-        else ("assert", "expect(", "XCTAssert", "#require(")
-    )
-    mark = "#" if name.endswith(".py") else "//"
-    return [
-        (n, text)
-        for n, text in lines
-        if any(word in text for word in words) and not text.lstrip().startswith(mark)
-    ]
-
-
-WORD = re.compile(r"[A-Za-z_]\w*")
-LITERAL = re.compile(r"\"(\\.|[^\"\\\n])*\"|'(\\.|[^'\\\n])*'|`(\\.|[^`\\\n])*`")
-TEST_START = re.compile(
-    r"^\s*((async\s+)?def\s|class\s|(it|test|testWidgets|describe|group)(\.\w+)?\()"
-)
-PYTHON_FUNCTION = re.compile(r"^\s*(?:async\s+)?def\s")
-PYTHON_BLOCK = re.compile(r"^\s*(?:(?:async\s+)?def|class)\s")
-IMPORT = re.compile(r"^\s*(import|from|export|use)\b|\brequire\(")
-
-
-def import_or_empty(text: str) -> bool:
-    """A line with no text, or an import line that names no test (a Swift `@testable` prefix aside)."""
-    if any(mark in text for mark in (".spec", ".test", "_test", " test_", "Test")):
-        return not text.strip()
-    return not text.strip() or bool(IMPORT.search(text.replace("@testable ", "", 1)))
-
-
-SYNTAX = {"import", "from", "as", "export", "use", "require", "const", "let", "var"}
-DEFINITION = re.compile(
-    r"\b(?:def|class|function|fn|struct|enum|trait|interface|mixin|extension)\s+(\w+)"
-    r"|^(?:export\s+)?(?:const|let|var|final|type)\s+(?:(?:[\w<>?\[\]]|,\s*)+\s+)?(\w+)\s*(?=[=:;<])"
-    r"|^(\w+)\s*(?::[^=]*)?=(?!=)|^(\w+)\s*\(\)\s*\{"
-    r"|^[A-Za-z_][\w<>?,\[\] ]*\s(\w+)\s*\("
-)
-
-
-def is_code(name: str) -> bool:
-    return Path(name).suffix in HASH | SLASH and not is_test_path(PurePosixPath(name))
-
-
-def defined_names(text: str) -> list[str]:
-    found = DEFINITION.findall(LITERAL.sub(" ", text))
-    return [name for groups in found for name in groups if name]
-
-
-def removed_blocks(lines: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
-    blocks: list[list[tuple[int, str]]] = []
-    for number, text in lines:
-        if blocks and blocks[-1][-1][0] == number - 1:
-            blocks[-1].append((number, text))
         else:
-            blocks.append([(number, text)])
-    return blocks
-
-
-def retired_names(
-    root: Path, removed: dict[str, list[tuple[int, str]]]
-) -> tuple[set[str], set[str]]:
-    names = {
-        word
-        for name, lines in removed.items()
-        if is_code(name)
-        for _, text in lines
-        for word in defined_names(text)
-    }
-    modules = {
-        word
-        for name in removed
-        if is_code(name) and not (root / name).exists()
-        for word in WORD.findall(PurePosixPath(name).stem)
-    }
-    names |= modules
-    remaining = subprocess.check_output(
-        [*GIT_LISTING, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=root,
-        text=True,
-    )
-    for name in filter(None, remaining.split("\0")):
-        path = root / name
-        if names and is_code(name) and path.is_file() and not path.is_symlink():
-            names -= set(WORD.findall(path.read_text(errors="replace")))
-    return names, modules & names
-
-
-def split_tests(block: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
-    tests: list[list[tuple[int, str]]] = [[]]
-    function: int | None = None
-    for number, text in block:
-        level = len(text) - len(text.lstrip())
-        code = text.strip() and not text.lstrip().startswith(("#", ")", "]", "}"))
-        if code and function is not None and level <= function:
-            function = None
-        helper = function is not None and level > function and PYTHON_BLOCK.match(text)
-        if TEST_START.match(text) and not helper:
-            if tests[-1]:
-                tests.append([])
-            function = level if PYTHON_FUNCTION.match(text) else None
-        tests[-1].append((number, text))
-    return tests
-
-
-REMOVAL = re.compile(
-    r"^\s*(?:[-*]\s+)?Removed test:\s*(.+?)\s*::\s*(.+?)\s*::\s*(\S.*)$"
-)
-
-
-TEST_NAME = re.compile(
-    r"\s*(?:async\s+)?(?:def|class)\s+(\w+)"
-    r"|\s*[\w.]+(?:\.each\b.*?\)\s*)?\(\s*(['\"`])(.*?)\2",
-    re.DOTALL,
-)
-
-
-def test_name(test: list[tuple[int, str]]) -> str | None:
-    if not test or not TEST_START.match(test[0][1]):
-        return None
-    match = TEST_NAME.match("\n".join(text for _, text in test))
-    return match and (match[1] or match[3])
-
-
-def recorded_removals(added: dict[str, list[tuple[int, str]]]) -> set[tuple[str, str]]:
-    return {
-        (match[1].strip("`"), match[2].strip("`'\""))
-        for name, lines in added.items()
-        if PurePosixPath(name).name == "PLAN.md"
-        for _, text in lines
-        if (match := REMOVAL.match(text))
-    }
-
-
-def lost_assertions(
-    blocks: list[tuple[str, list[tuple[int, str]]]],
-    retired: tuple[set[str], set[str]],
-    recorded: set[tuple[str, str]],
-) -> list[str]:
-    names, modules = retired
-    imported: dict[str, set[str]] = {}
-    for name, block in blocks:
-        imported.setdefault(name, set()).update(
-            word
-            for _, text in block
-            if IMPORT.search(text) and modules.intersection(WORD.findall(text))
-            for word in WORD.findall(text)
-        )
-    lost: list[str] = []
-    for name, block in blocks:
-        gone = names | imported[name] - SYNTAX
-        for test in split_tests(block):
-            text = "\n".join(t for _, t in test)
-            if (name, test_name(test)) in recorded:
-                continue
-            if not gone.intersection(WORD.findall(text)):
-                lost += [f"{name}:{n}" for n, _ in assertion_lines(name, test)]
-    return lost
+            continue
+        if home_files is not None and has_home_root(text):
+            home_files.add(other)
+    return added, removed
 
 
 def entry_file(root: Path, name: str, names: set[str]) -> bool:
@@ -760,6 +665,7 @@ def security_switch_offs(
 ) -> list[str]:
     names = sorted(name for name in added if not name.startswith(UNOWNED))
     skipped = generated_sources(root, names)
+    skipped |= record_skip(root) if RECORD in names else set()
     found = [
         hit
         for name in names
@@ -769,32 +675,56 @@ def security_switch_offs(
         )
     ]
     for name in names:
-        if hard_eng_workflow(name) and (root / name).is_file():
-            found += workflow_hits(name, (root / name).read_text())
+        if hard_eng_workflow(name, root) and (root / name).is_file():
+            found += workflow_hits(name, (root / name).read_text(), root)
     return found
 
 
-def ui_candidate(text: str) -> bool:
-    return ("transition" in text and "all" in text) or any(
-        mark in text for mark in UI_MARKS
+def ui_candidate(name: str, text: str) -> bool:
+    if PurePosixPath(name).name == "DESIGN.md":
+        return any(m in text for m in ("Weight", "weight", "--text-"))
+    web = name.endswith(UI_SUFFIXES[:-1])
+    return (
+        ("transition" in text and "all" in text)
+        or any(mark in text for mark in UI_MARKS + (FONT_MARKS if web else ()))
+        or (name.endswith((".tsx", ".jsx")) and "key" in text)
+        or (web and bool(UI_TOKEN_MARK.search(text)))
     )
 
 
 def ui_source_check(root: Path, added: dict[str, list[tuple[int, str]]]) -> None:
     marked = {
-        name: [(n, t) for n, t in lines if ui_candidate(t)]
+        name: [(n, t) for n, t in lines if ui_candidate(name, t)]
         for name, lines in added.items()
-        if name.endswith(UI_SUFFIXES)
+        if name.endswith(UI_SUFFIXES) or PurePosixPath(name).name == "DESIGN.md"
     }
     if candidates := {name: lines for name, lines in marked.items() if lines}:
         from ui_rules import ui_findings
 
         if found := ui_findings(root, candidates):
             raise ValueError(
-                "HE-UI-SOURCE: Added UI lines must hold no transition on every property "
-                "and no colour literal outside a theme or token file. "
+                "HE-UI-SOURCE: Added UI lines must hold no transition on every property, "
+                "no colour literal outside a theme or token file and no undefined Tailwind theme token. "
                 + "; ".join(found)
             )
+    dragged = {
+        name: hits
+        for name, lines in added.items()
+        if name.endswith(UI_SUFFIXES)
+        and (hits := [(n, t) for n, t in lines if any(m in t for m in DRAG_MARKS)])
+    }
+    if dragged:
+        from ui_drag import drag_findings
+
+        if found := drag_findings(root, dragged):
+            raise ValueError(
+                "HE-UI-SOURCE: Added drag code must use a maintained drag library, "
+                "and no list or item may trap page scrolling. " + "; ".join(found)
+            )
+    if platform := [name for name in added if name.endswith(FLUTTER_PLATFORM_FILES)]:
+        from flutter_renderer import impeller_check
+
+        impeller_check(root, platform)
 
 
 def scoped_names(
@@ -803,8 +733,39 @@ def scoped_names(
     return sorted(
         name
         for name in added.keys() | removed.keys()
-        if not name.startswith(UNOWNED) and switch_off_pattern(name) is not None
+        if not name.startswith(UNOWNED) and switch_off_form(name) is not None
     )
+
+
+IMPORT = re.compile(r"^\s*(import|from|export|use)\b|\brequire\(")
+
+
+def import_or_empty(text: str) -> bool:
+    """A line with no text, or an import line that names no test (a Swift `@testable` prefix aside)."""
+    if any(mark in text for mark in (".spec", ".test", "_test", " test_", "Test")):
+        return not text.strip()
+    return not text.strip() or bool(IMPORT.search(text.replace("@testable ", "", 1)))
+
+
+def assertion_lines(name: str, lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    if name.endswith(".py"):
+        return [
+            (n, text)
+            for n, text in lines
+            if "assert" in text
+            and ("#" not in text or not text.lstrip().startswith("#"))
+        ]
+    return [
+        (n, text)
+        for n, text in lines
+        if (
+            "assert" in text
+            or "expect(" in text
+            or "XCTAssert" in text
+            or "#require(" in text
+        )
+        and ("//" not in text or not text.lstrip().startswith("//"))
+    ]
 
 
 def assertion_balance(
@@ -812,40 +773,47 @@ def assertion_balance(
     added: dict[str, list[tuple[int, str]]],
     removed: dict[str, list[tuple[int, str]]],
     skipped: set[str],
-) -> tuple[list[str], int]:
-    gained = 0
-    blocks: list[tuple[str, list[tuple[int, str]]]] = []
-    for name in scoped_names(added, removed):
-        if name not in skipped and is_test_path(PurePosixPath(name)):
-            gained += len(assertion_lines(name, added.get(name, [])))
-            blocks += [(name, b) for b in removed_blocks(removed.get(name, []))]
-    recorded = recorded_removals(added)
-    lost = lost_assertions(blocks, (set(), set()), recorded)
-    if len(lost) > gained:
-        lost = lost_assertions(blocks, retired_names(root, removed), recorded)
-    return lost, gained
-
-
-def is_ancestor(root: Path, older: str, newer: str) -> bool:
-    return (
-        subprocess.run(
-            ["git", "merge-base", "--is-ancestor", older, newer],
-            cwd=root,
-            capture_output=True,
-            check=False,
-        ).returncode
-        == 0
+    base: str,
+    gone: dict[str, str],
+) -> tuple[dict[str, str | None], int]:
+    tests = [
+        name
+        for name in scoped_names(added, removed)
+        if name not in skipped and is_test_path(PurePosixPath(name))
+    ]
+    gained = dropped = 0
+    for name in tests:
+        gained += len(assertion_lines(name, added.get(name, [])))
+        dropped += len(assertion_lines(name, removed.get(name, [])))
+    if dropped <= gained:
+        return {}, gained
+    from removed_tests import (
+        judged_tests,
+        lost_assertions,
+        package_removals,
+        recorded_removals,
+        removed_blocks,
+        removed_files,
+        retired_names,
     )
 
-
-def whole_branch_balance(root: Path, point: str) -> tuple[str, list[str], int] | None:
-    """The assertion balance from the branch point, when it lies before the judged range."""
-    whole = default_branch_point(root)
-    if not whole or whole == point or not is_ancestor(root, whole, point):
-        return None
-    added, removed = diff_lines(root, whole)
-    skipped = generated_sources(root, scoped_names(added, removed))
-    return whole, *assertion_balance(root, added, removed, skipped)
+    covered = removed_files(root, added)
+    blocks = [
+        (name, b)
+        for name in tests
+        if name not in covered
+        for b in removed_blocks(removed.get(name, []))
+    ]
+    judged = judged_tests(blocks, recorded_removals(added))
+    retired: tuple[set[str], set[str]] = (set(), set())
+    lost = lost_assertions(blocks, judged, retired)
+    if len(lost) > gained and (retired := retired_names(root, removed))[0]:
+        lost = lost_assertions(blocks, judged, retired)
+    if len(lost) > gained and (excused := package_removals(root, removed, gone, base)):
+        blocks = [(name, block) for name, block in blocks if name not in excused]
+        judged = [test for test in judged if test[0] not in excused]
+        lost = lost_assertions(blocks, judged, retired)
+    return lost, gained
 
 
 def flutter_changed(root: Path, names: list[str]) -> bool:
@@ -877,66 +845,154 @@ def added_switch_offs(
     added: dict[str, list[tuple[int, str]]],
     names: list[str],
     skipped: set[str],
+    removed: dict[str, list[tuple[int, str]]] | None = None,
+    base: str | None = None,
 ) -> list[str]:
-    found = security_switch_offs(root, added)
+    from pbt_guards import pbt_added_hits
+
+    found = security_switch_offs(root, added) + pbt_added_hits(
+        root, added, removed, base, skipped
+    )
     for name in names:
         if name not in skipped:
             found += pattern_switch_offs(root, name, added.get(name, []), "adds")
     return found
 
 
-def whole_refusals(root: Path) -> list[str]:
-    from whole_project import validate_whole_project
+class RuleFindings(ValueError):
+    """Rule findings of a change, with the changed paths that the check still needs."""
 
-    try:
-        validate_whole_project(root)
-    except ValueError as error:
-        return [str(error)]
-    return []
+    def __init__(self, entries: list[str], changed: set[str]) -> None:
+        super().__init__("\n".join(entries))
+        self.entries = entries
+        self.changed = changed
 
 
 def validate_rules(
-    root: Path, base: str | None, screens: bool = True, full: bool = False
-) -> None:
-    """The full check leaves changed-line findings to the whole-project pass, which holds them all, so one run lists everything."""
-    if not full:
+    root: Path,
+    base: str | None,
+    screens: bool = True,
+    full: bool = False,
+    stage: str | None = None,
+    hold: bool = False,
+) -> set[str]:
+    """The full check leaves changed-line findings to the whole-project pass, which holds them all, so one run lists everything; `hold` lets a static run list each rule group too (#1893); the local Complete check adds a failed UI evidence step to those findings (#944)."""
+    if not full and not hold:
         validate_comments(root, base)
-    validate_suppressions(root, base, screens, full)
+    in_ci = os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI")
+    if not (full and screens and stage == "Complete" and not in_ci):
+        return validate_suppressions(root, base, screens, full, hold)
+    from local_ui_proof import local_ui_proof_problem
+
+    found: list[str] = []
+    try:
+        changed_names = validate_suppressions(root, base, screens, full)
+    except RuleFindings as findings:
+        changed_names, found = findings.changed, list(findings.entries)
+    if problem := local_ui_proof_problem(root, base, changed_names):
+        found.append(f"UI evidence: {problem}")
+    if found:
+        raise RuleFindings(found, changed_names)
+    return changed_names
 
 
 def validate_suppressions(
-    root: Path, base: str | None, screens: bool = True, full: bool = False
-) -> None:
+    root: Path,
+    base: str | None,
+    screens: bool = True,
+    full: bool = False,
+    hold: bool = False,
+) -> set[str]:
     joins: dict[str, list[int]] = {}
+    files: set[str] = set()
+    gone: dict[str, str] = {}
+    home_files: set[str] = set()
     try:
         point, empty = diff_base(root, base or default_branch_point(root) or "HEAD")
-        added, removed = diff_lines(root, point, joins)
+        diff_point = point
+        added, removed = diff_lines(root, point, joins, files, gone, home_files)
     except subprocess.CalledProcessError as error:
         raise ValueError(
             "Cannot verify suppression scope; fetch or supply a valid Git --base"
         ) from error
     names = scoped_names(added, removed)
     skipped = generated_sources(root, names)
-    lost, gained = assertion_balance(root, added, removed, skipped)
-    if len(lost) > gained and base and (whole := whole_branch_balance(root, point)):
-        point, lost, gained = whole
-    found = [] if full else added_switch_offs(root, added, names, skipped)
+    skipped |= record_skip(root) if RECORD in {*added, *removed} else set()
+    lost, gained = assertion_balance(root, added, removed, skipped, point, gone)
+    found = (
+        [] if full else added_switch_offs(root, added, names, skipped, removed, point)
+    )
+    if len(lost) > gained and base:
+        from removed_tests import whole_branch_balance
+
+        if whole := whole_branch_balance(root, point):
+            point, lost, gained = whole
     if len(lost) > gained:
+        tests = "; ".join(dict.fromkeys(filter(None, lost.values())))
         found.append(
             f"tests lose {len(lost) - gained} assertion lines net "
             f"({len(lost)} removed, {gained} added) since {point[:12]}; "
             f"removed at {', '.join(lost)}. "
-            "To remove a whole test, add `Removed test: <path> :: <test name> :: "
+            + (f"Lost tests (path :: name): {tests}. " if tests else "")
+            + "To remove a whole test, add `Removed test: <path> :: <test name> :: "
             "<what still proves it or why it is unneeded>` to the plan; the test name "
-            "is the function name for a Python test and the text between the quotes "
-            "for it(), test() and testWidgets(). An assertion in a test that stays "
-            "must stay or get an equal check"
+            "is the function name for a Python test or for a helper with assertions, "
+            "and the text between the quotes for it(), test() and testWidgets(). For a "
+            "test file gone at the head, add `Removed test file: <path> :: <what still "
+            "proves it or why it is unneeded>`; it covers every test and helper in "
+            "that file, and a file that still exists gets no cover. An assertion in a "
+            "test that stays must stay or get an equal check"
         )
+    changed = files | added.keys() | removed.keys()
     refusals = [switch_off_refusal(found)] if found else []
-    refusals += whole_refusals(root) if full else []
-    if refusals:
-        raise ValueError("\n".join(refusals))
+    if "DESIGN.md" in changed and not empty:
+        from design_change import edit_refusals
+
+        refusals += edit_refusals(root, changed, diff_point)
+    if any(added.values()):
+        from secret_text import one_piece_keys, private_text
+
+        refusals += one_piece_keys(added, UNOWNED)
+        refusals += private_text(root, added, removed, home_files, point)
+    if full:
+        from whole_project import RuleTimes, whole_blocks
+
+        renames, times = {new: old for old, new in gone.items() if new}, RuleTimes()
+        refusals += whole_blocks(
+            root, changed, added, diff_point, removed, renames, times=times
+        )
+        print(times.line(), flush=True)
+    hold = hold or full
+    if refusals and not hold:
+        raise RuleFindings(refusals, changed)
+    from changed_scans import quick_rules
+
+    checks: list[Callable[[], object]] = (
+        [] if full else quick_rules(root, added, removed, changed, point)
+    )
     if not empty:
-        ui_source_check(root, added)
-        if screens:
-            text_walls_check(root, point, joins, added, removed)
+        checks += [
+            lambda: ui_source_check(root, added),
+            lambda: instruction_lint(root, added, changed),
+            lambda: screens and text_walls_check(root, point, joins, added, removed),
+        ]
+    late_checks(changed, hold, checks, refusals)
+    return changed
+
+
+def late_checks(
+    changed: set[str],
+    hold: bool,
+    checks: list[Callable[[], object]],
+    found: list[str],
+) -> None:
+    """The quick check stops at the first refusal; the full and the static check (`hold`) run every check and raise their refusals, after the earlier ones in `found`, together as rule findings, which wait for the gates (#944)."""
+    for run in checks:
+        try:
+            run()
+        except ValueError as error:
+            if not hold:
+                raise
+            found.append(str(error))
+    if found:
+        raise RuleFindings(found, changed)

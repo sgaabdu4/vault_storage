@@ -38,3 +38,159 @@ prefix_rule(
     decision = "forbidden",
     justification = "Merge through python3 .hooks/hard-eng.py ship --pr <PR URL> --stage merge",
 )
+# Codex matches only a command that starts with these exact words. A later
+# --no-verify, a -nm group, another core.hooksPath value, GIT_CONFIG_*,
+# git config core.hooksPath and other wrappers are not caught here.
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "push", "--no-verify"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "push", "--no-verify"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", "--no-verify"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", "--no-verify"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", "-n"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", "-n"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "-c", "core.hooksPath=/dev/null"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "-c", "core.hooksPath=/dev/null"],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "-c", "core.hooksPath="],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "-c", "core.hooksPath="],
+    decision = "forbidden",
+    justification = "This skips a Git hook. Run the command without it and fix the finding the hook reports.",
+)
+# Killing by name and blanket staging reach other agents' work. Only these
+# leading words are caught;
+# kill $(pgrep ...), a later blanket flag and inline comment bodies are not caught here.
+prefix_rule(
+    pattern = ["pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["env", "pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["command", "pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["xargs", "pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["exec", "pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/opt/homebrew/bin/pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/usr/local/bin/pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/usr/bin/pkill"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["env", "killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["command", "killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["xargs", "killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["exec", "killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/opt/homebrew/bin/killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/usr/local/bin/killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = ["/usr/bin/killall"],
+    decision = "forbidden",
+    justification = "Killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "add", ["-A", "--all", ".", "./"]],
+    decision = "forbidden",
+    justification = "Stage named paths: `git add <paths>`.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "add", ["-A", "--all", ".", "./"]],
+    decision = "forbidden",
+    justification = "Stage named paths: `git add <paths>`.",
+)
+prefix_rule(
+    pattern = [["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", ["-a", "-am", "--all"]],
+    decision = "forbidden",
+    justification = "Stage named paths: `git add <paths>`.",
+)
+prefix_rule(
+    pattern = [["env", "command", "xargs", "exec"], ["git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"], "commit", ["-a", "-am", "--all"]],
+    decision = "forbidden",
+    justification = "Stage named paths: `git add <paths>`.",
+)

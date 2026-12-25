@@ -114,7 +114,7 @@ def _read(shipment: Shipment, endpoint: str) -> dict[str, object] | None:
 
 
 def _put(shipment: Shipment, endpoint: str, body: dict[str, object]) -> None:
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(prefix="hard-eng-join-") as folder:
         path = Path(folder) / "protection.json"
         path.write_text(json.dumps(body))
         gh(shipment.root, "api", "--method", "PUT", endpoint, "--input", str(path))

@@ -8,6 +8,7 @@ from gate_config import JsonObject
 
 VERSION = re.compile(r"(\d+(?:\.\d+)*)(.*)", re.DOTALL)
 NAME_GAPS = re.compile(r"[-_.]+")
+FIXED_EVENT = "it has a fixed event"
 Bound = tuple[int, ...]
 SEMVER_PRERELEASE = r"(-[0-9A-Za-z.-]+)?"
 PRERELEASE = {
@@ -69,7 +70,7 @@ def range_end(events: list[JsonObject]) -> Bound | None:
     ends: list[object] = []
     for event in events:
         if "fixed" in event:
-            raise ValueError("it has a fixed event")
+            raise ValueError(FIXED_EVENT)
         if set(event) - {"introduced", "last_affected"}:
             raise ValueError("it has an event that Hard Eng cannot read")
         ends += [event["last_affected"]] if "last_affected" in event else []
@@ -85,11 +86,8 @@ def range_end(events: list[JsonObject]) -> Bound | None:
     return core
 
 
-def last_affected(
-    advisory: JsonObject, ecosystem: str, name: str
-) -> list[Bound | None]:
-    """Where each range of the advisory ends; None for a range with no end. Any fixed event is an error."""
-    ranges = [
+def ranges_of(advisory: JsonObject, ecosystem: str, name: str) -> list[JsonObject]:
+    return [
         found
         for entry in objects(advisory.get("affected"))
         if isinstance(entry.get("package"), dict)
@@ -97,6 +95,27 @@ def last_affected(
         and normal(ecosystem, entry["package"].get("name")) == normal(ecosystem, name)
         for found in objects(entry.get("ranges"))
     ]
+
+
+def fixed_releases(advisory: JsonObject, ecosystem: str, name: str) -> list[str]:
+    """The fixed releases that the report holds; a GIT range names commits, and an unreadable record names none."""
+    try:
+        return [
+            event["fixed"]
+            for found in ranges_of(advisory, ecosystem, name)
+            if found.get("type") != "GIT"
+            for event in objects(found.get("events"))
+            if isinstance(event.get("fixed"), str) and event["fixed"]
+        ]
+    except ValueError:
+        return []
+
+
+def last_affected(
+    advisory: JsonObject, ecosystem: str, name: str
+) -> list[Bound | None]:
+    """Where each range of the advisory ends; None for a range with no end. Any fixed event is an error."""
+    ranges = ranges_of(advisory, ecosystem, name)
     if not ranges:
         raise ValueError(f"it has no range for {name}")
     return [range_end(objects(found.get("events"))) for found in ranges]
@@ -124,7 +143,25 @@ def bound_of(advisory: JsonObject, ecosystem: str, name: str) -> list[Bound | No
         raise ValueError(f"{advisory.get('id')}: {error}") from error
 
 
-def accept_unfixed(item: JsonObject, fetch: Fetch) -> None:
+def registry_versions(
+    ecosystem: str, name: str, fetch: Fetch, silent: set[str]
+) -> list[str]:
+    """`silent` holds each ecosystem whose registry gave no answer in this run; it is not asked again."""
+    if ecosystem in silent:
+        raise ValueError(
+            "the registry was not asked for this package, because it did not answer for an earlier one"
+        )
+    try:
+        return READERS[ecosystem](name, fetch)
+    except (OSError, TypeError, ValueError) as error:
+        from urllib.error import HTTPError
+
+        if isinstance(error, OSError) and not isinstance(error, HTTPError):
+            silent.add(ecosystem)
+        raise ValueError(f"the registry could not be read: {error}") from error
+
+
+def accept_unfixed(item: JsonObject, fetch: Fetch, silent: set[str]) -> None:
     """Print one line and return when the advisories of this package are proven unfixed, else raise ValueError."""
     package = item["package"]
     if not isinstance(package, dict):
@@ -148,11 +185,7 @@ def accept_unfixed(item: JsonObject, fetch: Fetch) -> None:
     closed = [bound for bound in bounds if bound is not None]
     if closed and installed > min(closed):
         raise ValueError(f"{version} is above the affected range")
-    try:
-        versions = READERS[ecosystem](name, fetch)
-    except (OSError, TypeError, ValueError) as error:
-        raise ValueError(f"the registry could not be read: {error}") from error
-    for other in versions:
+    for other in registry_versions(ecosystem, name, fetch, silent):
         if (closed and above(other, min(closed), ecosystem)) or (
             None in bounds and above_installed(other, version, ecosystem)
         ):

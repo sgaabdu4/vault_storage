@@ -1,12 +1,14 @@
 """Ask a tool which files it checks and compare that with the files git tracks."""
 
+import os
 import re
 import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
 
 from generated_marks import generated_sources
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, SOURCE_FILE
+from project_files import left_out as hidden_paths
 
 SOURCE_FOLDERS = frozenset(
     {
@@ -37,7 +39,6 @@ SOURCE_FOLDERS = frozenset(
         "venv",
     }
 )
-MARKER = ".hooks/hard-eng-source.json"
 
 
 def glob_regex(pattern: str) -> re.Pattern[str]:
@@ -63,8 +64,9 @@ def glob_regex(pattern: str) -> re.Pattern[str]:
 
 def tracked(directory: Path, suffixes: tuple[str, ...]) -> list[str]:
     """Tracked and new files below a folder, relative to it, with one of the suffixes."""
+    listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
     listed = subprocess.run(
-        [*GIT_LISTING, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        [*GIT_LISTING, *listing, *hidden_paths()],
         cwd=directory,
         capture_output=True,
         text=True,
@@ -77,17 +79,27 @@ def tracked(directory: Path, suffixes: tuple[str, ...]) -> list[str]:
     ]
 
 
+def files_below(folder: str, prefix: str, names: set[str]) -> None:
+    try:
+        entries = os.scandir(folder)
+    except OSError:
+        return
+    with entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                files_below(entry.path, f"{prefix}{entry.name}/", names)
+            elif entry.is_file():
+                names.add(prefix + entry.name)
+
+
 def installed_files(directory: Path) -> set[str]:
     """The files Hard Eng writes into a project, which the project does not check; Hard Eng's own source has no such files."""
-    if not (directory / MARKER).is_file():
+    if not (directory / SOURCE_FILE).is_file():
         return set()
     from update import scaffold_files
 
-    names = {
-        path.relative_to(directory).as_posix()
-        for path in (directory / ".hooks").rglob("*")
-        if path.is_file()
-    }
+    names: set[str] = set()
+    files_below(f"{directory}/.hooks", ".hooks/", names)
     if (directory / ".agents/skills").is_dir():
         names |= scaffold_files(directory)
     return names
@@ -139,10 +151,10 @@ def requires_python(directory: Path) -> tuple[int, int] | None:
         project = tomllib.loads((directory / "pyproject.toml").read_text())
     except (OSError, tomllib.TOMLDecodeError):
         return None
-    found = MINIMUM_VERSION.search(
+    bounds = MINIMUM_VERSION.findall(
         str(project.get("project", {}).get("requires-python", ""))
     )
-    return (int(found[1]), int(found[2])) if found else None
+    return max(((int(major), int(minor)) for major, minor in bounds), default=None)
 
 
 def requires_python_of(directory: Path, sample: str | None) -> tuple[int, int] | None:
@@ -170,7 +182,7 @@ def ruff_config_of(folder: Path) -> bool:
     return isinstance(tool, dict) and "ruff" in tool
 
 
-MINIMUM_VERSION = re.compile(r"(?:>=|~=)\s*(\d+)\.(\d+)")
+MINIMUM_VERSION = re.compile(r"(?:>=|~=|>)\s*(\d+)\.(\d+)")
 TARGET_VERSION = re.compile(r"py(\d)(\d+)")
 RUFF_SUFFIXES = (".py", ".pyi", ".pyw", ".ipynb")
 

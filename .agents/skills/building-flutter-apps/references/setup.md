@@ -12,7 +12,7 @@ Signals: new Flutter app, `analysis_options.yaml`, `pubspec.yaml`, `dart analyze
 
 ## Lint wiring
 
-Copy [analysis_options.yaml](analysis_options.yaml) to the project root. It wires `flutter_skill_lints: ^0.15.0` and `riverpod_lint: ^3.1.9` under top-level `plugins:`, keeps strict inference enabled, and enforces `no_dynamic_casts` plus `no_raw_types`.
+Copy [analysis_options.yaml](analysis_options.yaml) to the project root. It wires `flutter_skill_lints: ^0.16.0` and `riverpod_lint: ^3.1.9` under top-level `plugins:`, keeps strict inference enabled, and enforces `no_dynamic_casts` plus `no_raw_types`.
 
 Pure-Dart CLI packages use their native Dart analysis profile; do not add either Flutter/Riverpod plugin.
 
@@ -25,9 +25,9 @@ dart pub get
 dart analyze
 ```
 
-Then use the [Dart Decimate](dart-decimate.md) project path: an installed Hard
-Eng project runs `python3 .hooks/hard-eng.py check`; a standalone project with
-no established check runs the direct native command from its Git root.
+Then use the [Dart Decimate](dart-decimate.md) project path: a project with an
+established check uses it; a project with none runs the direct native command
+from its Git root.
 
 ## Extension template
 

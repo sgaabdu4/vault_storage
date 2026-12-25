@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from freshness import Stale, newer
-from tool_setup import managed_command
+from tool_setup import command_uv_env, managed_command
 
 REQUIREMENT = re.compile(
     r"\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?P<extras>\[[^\]]*\])?"
@@ -144,7 +144,9 @@ def floor(item: Declared, floors: dict[str, str], name: str, current: str) -> st
     return item.lower if newer(item.lower, locked) else locked
 
 
-def poetry_steps(directory: Path, stale: list[Stale]) -> str:
+def poetry_steps(directory: Path, stale: list[Stale], on_base: bool) -> str:
+    from dependency_bump import repair_step
+
     declared = declarations(directory)
     floors = lock_floors(directory)
     lines: dict[tuple[str, ...], list[str]] = {}
@@ -163,9 +165,9 @@ def poetry_steps(directory: Path, stale: list[Stale]) -> str:
         " ".join([STEP, *map(shlex.quote, options), *map(shlex.quote, entries)])
         for options, entries in lines.items()
     ]
-    parts = [
-        f"Run `{'`, then `'.join(commands)}` in a separate PR first (baseline repair)."
-    ] * bool(commands)
+    parts = [repair_step(f"Run `{'`, then `'.join(commands)}`", on_base)] * bool(
+        commands
+    )
     if legacy:
         parts.append(
             "Move the entries of [tool.poetry.dev-dependencies] to [tool.poetry.group.dev.dependencies] "
@@ -179,9 +181,14 @@ def poetry_steps(directory: Path, stale: list[Stale]) -> str:
 
 def solver_versions(directory: Path, args: list[str]) -> dict[str, str]:
     """The version that Poetry's solver picks for each package that its dry run lists."""
-    environment = {**os.environ, "POETRY_SOLVER_MIN_RELEASE_AGE": "2"}
+    command = managed_command(["poetry", *args])
+    environment = command_uv_env(
+        command,
+        {**os.environ, "POETRY_SOLVER_MIN_RELEASE_AGE": "2"},
+        directory=directory,
+    )
     done = subprocess.run(
-        managed_command(["poetry", *args]),
+        command,
         cwd=directory,
         env=environment,
         capture_output=True,
@@ -191,9 +198,12 @@ def solver_versions(directory: Path, args: list[str]) -> dict[str, str]:
     )
     if done.returncode:
         shown = " ".join(shlex.quote(argument) for argument in args)
-        raise ValueError(
-            f"`uvx poetry {shown}` failed: {(done.stdout + done.stderr).strip()}"
-        )
+        output = (done.stdout + done.stderr).strip()
+        if environment and "UV_TOOL_DIR" in environment:
+            from sandbox_uv_cache import cache_failure_note
+
+            output += cache_failure_note(command, directory, environment, output)
+        raise ValueError(f"`uvx poetry {shown}` failed: {output}")
     return {
         canonical(found["name"]): found["versions"].rpartition("-> ")[2]
         for found in OPERATION.finditer(done.stdout)
