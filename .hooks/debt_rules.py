@@ -3,6 +3,8 @@
 import os
 import subprocess
 from collections import Counter
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -17,7 +19,9 @@ from debt import (
     still_found,
 )
 from gate_config import DEBT_FILE
-from project_files import KEPT
+from project_files import KEPT, keep
+
+RELEASE_RULE = "CI production deploy"
 
 
 def rule_key(header: str) -> str:
@@ -25,14 +29,13 @@ def rule_key(header: str) -> str:
 
 
 def never_recorded(key: str, hit: str) -> bool:
-    """A hit about a secret or a deploy with no Sentry DSN is never old debt: a whole rule about secrets, an env-config hit that stores one or deploys with no DSN, a plugin MCP secret finding, or a clash with the user's own Codex config, which is no part of the project."""
+    """A hit about a secret is never old debt: a whole rule about secrets, an env-config hit that stores one, a plugin MCP secret finding, or a clash with the user's own Codex config, which is no part of the project."""
     if key in NEVER_RULES:
         return True
     if key == "HE-ENV-CONFIG":
-        from env_config import DEPLOYS
         from env_config_values import SECRET_FINDINGS
 
-        return any(found in hit for found in (*SECRET_FINDINGS, DEPLOYS))
+        return any(found in hit for found in SECRET_FINDINGS)
     if key == "Antigravity plugin MCP":
         from agy_plugins import PLUGIN_SECRET_FINDINGS
 
@@ -42,6 +45,23 @@ def never_recorded(key: str, hit: str) -> bool:
 
         return JOIN_FINDING in hit
     return False
+
+
+def deploys_without_dsn(key: str, hit: str) -> bool:
+    if key != "HE-ENV-CONFIG":
+        return False
+    from env_config import DEPLOYS
+
+    return DEPLOYS in hit
+
+
+def new_deploy(
+    root: Path, base: str | None, key: str, hit: str, *, unknown: bool = False
+) -> bool:
+    """A deploy with no Sentry DSN, or one outside the release flow, is old only when the base tree already has it; the finding names no line, so its place cannot tell. With no base known the answer is `unknown`."""
+    if key != RELEASE_RULE and not deploys_without_dsn(key, hit):
+        return False
+    return unknown if base is None else (key, hit) not in base_deploys(root, base)
 
 
 def rule_form(hit: str) -> str:
@@ -176,7 +196,7 @@ def scan_rules(
         for hit, (line, count, _) in zip(hits, row, strict=True):
             if not key:
                 notes.append(hit)
-            elif never_recorded(key, hit):
+            elif never_recorded(key, hit) or new_deploy(root, target, key, hit):
                 refused[f"rule {key}"] += 1
             elif count:
                 lines.setdefault(key, Counter())[DIGIT_RUN.sub("N", line)] += count
@@ -226,7 +246,10 @@ def recorded_rules(
         free = available.get(key := rule_key(header), Counter())
         new = []
         for hit, (line, old, need) in zip(hits, row, strict=True):
-            if never_recorded(key, hit) or (record.pending and old < need):
+            if never_recorded(key, hit) or (
+                record.pending
+                and (old < need or new_deploy(root, target, key, hit, unknown=True))
+            ):
                 new.append(hit)
             elif not record.pending:
                 taken = min(free[form := rule_form(line)], old)
@@ -290,10 +313,12 @@ def known_rule_lines(
     return {key: found for key, found in rules.items() if found}, refused, notes
 
 
-def base_rules(root: Path, base: str) -> dict[str, Counter[str]]:
-    """The rule findings of the base tree, so the PR that records a waiting mark records none that it caused itself. The tree goes into a scratch repository that borrows this one's objects: a sandbox may forbid writes to `.git/worktrees`."""
+@contextmanager
+def base_tree(root: Path, base: str) -> Generator[Path]:
+    """The base commit's files in a scratch repository that borrows this one's objects: a sandbox may forbid writes to `.git/worktrees`."""
     import tempfile
 
+    from forge import release_branch
     from plans import _git_output
 
     shared = _git_output(
@@ -313,16 +338,54 @@ def base_rules(root: Path, base: str) -> dict[str, Counter[str]]:
             ["checkout-index", "--all", "--quiet"],
         ):
             subprocess.run([*git, *step], capture_output=True, check=True)
+        if default := release_branch(root):
+            head = ("refs/remotes/origin/HEAD", f"refs/remotes/origin/{default}")
+            subprocess.run([*git, "symbolic-ref", *head], check=True)
+        yield tree
+
+
+def base_rules(root: Path, base: str) -> dict[str, Counter[str]]:
+    """The rule findings of the base tree, so the PR that records a waiting mark records none that it caused itself."""
+    with base_tree(root, base) as tree:
         return rule_lines(tree, None)
+
+
+def base_deploys(root: Path, base: str) -> frozenset[tuple[str, str]]:
+    """The deploys with no Sentry DSN, or outside the release flow, that the base tree already has, each with its rule."""
+
+    def found() -> frozenset[tuple[str, str]]:
+        from env_config import ENV_CONFIG_HEADER, env_config_findings
+        from project_files import project_names
+        from store_release import release_kinds
+        from whole_project import listed_names, text_files
+
+        with base_tree(root, base) as tree:
+            names = listed_names(tree)
+            texts = text_files(tree, project_names(tree, names, legacy_hooks=False))
+            kinds = [
+                (ENV_CONFIG_HEADER, env_config_findings(tree, names, texts)),
+                *release_kinds(tree, texts),
+            ]
+        return frozenset(
+            (key, hit)
+            for header, hits in kinds
+            for hit in hits
+            if (key := rule_key(header)) == RELEASE_RULE
+            or deploys_without_dsn(key, hit)
+        )
+
+    return keep("references", ("base deploys", str(root), base), found)
 
 
 def env_blocking_finding(hit: str) -> bool:
     """True when an HE-ENV-CONFIG line must be fixed on a companion env branch rather than carried from base."""
     from env_config import ENV_DIR
 
-    return hit.startswith(
-        (f"{ENV_DIR}/", f"{ENV_DIR}:", "hard-eng.gates.json:")
-    ) or never_recorded("HE-ENV-CONFIG", hit)
+    return (
+        hit.startswith((f"{ENV_DIR}/", f"{ENV_DIR}:", "hard-eng.gates.json:"))
+        or deploys_without_dsn("HE-ENV-CONFIG", hit)
+        or never_recorded("HE-ENV-CONFIG", hit)
+    )
 
 
 def clean_env_fix(

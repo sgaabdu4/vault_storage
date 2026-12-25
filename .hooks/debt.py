@@ -37,9 +37,7 @@ NEVER_FINDINGS = re.compile(
     r"next-frame-call-(?:javascript|dart)(?![\w-])|(?<![\w-])avoid_frame_deferral(?![\w-])"
 )
 # Rule headers about secrets and switched-off checks; the empty header is a setup step.
-NEVER_RULES = frozenset(
-    {"HE-NO-SWITCH-OFF", "CI secret upload", "CI production deploy", "CI reuse", ""}
-)
+NEVER_RULES = frozenset({"HE-NO-SWITCH-OFF", "CI secret upload", "CI reuse", ""})
 PRS = 10
 ADOPT = "`python3 .hooks/hard-eng.py adopt`"
 DIGITS = "0123456789"

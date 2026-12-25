@@ -164,13 +164,16 @@ def load_word(name: str) -> str:
     return path.stem if is_test_name(path) else ""
 
 
-def matching_lines(root: Path, rev: str, pattern: str) -> dict[str, list[str]] | None:
-    """The lines that match this extended pattern in each code, page and build file outside each test folder, without Hard Eng's own and the tools' own settings, which load nothing, at `rev` (in the checkout when it is empty); None when git cannot search. The pattern goes through standard input, so a long one fits."""
+def matching_lines(
+    root: Path, rev: str, pattern: str, *, fixed: bool = False
+) -> dict[str, list[str]] | None:
+    """The lines that match this extended pattern, or with `fixed` hold one of its lines as plain text, in each code, page and build file outside each test folder, without Hard Eng's own and the tools' own settings, which load nothing, at `rev` (in the checkout when it is empty); None when git cannot search. The pattern goes through standard input. A long word list goes as plain text, since the macOS regex library refuses a pattern over 64 KiB."""
     from capture_inputs import own_settings
     from update import maybe_installed
 
     done = subprocess.run(
-        ["git", "grep", "-a", "-z", "-E", *([] if rev else ["--untracked"])]
+        ["git", "grep", "-a", "-z", "-F" if fixed else "-E"]
+        + ([] if rev else ["--untracked"])
         + ["-f", "-", *([rev] if rev else [])]
         + ["--", *(f":(glob,icase)**/*.{suffix}" for suffix in NAMING_SUFFIXES)]
         + [f":(glob,icase)**/{name}" for name in BUILD_FILES],
@@ -201,12 +204,9 @@ def named_in(
     root: Path, rev: str, words: Mapping[str, str]
 ) -> dict[str, set[str]] | None:
     """For each of these files that a code, page or build file names, the files that hold its word as a whole file name; None when git cannot search. One search serves all words. A build file, such as package.json, names test files to run them, so it counts for no test-named file."""
-    escaped = "|".join(
-        "".join(f"\\{char}" if char in "[]\\.^$*+?(){}|" else char for char in word)
-        for word in sorted(set(words.values()))
+    lines = matching_lines(
+        root, rev, "\n".join(sorted(set(words.values()))), fixed=True
     )
-    edge = "[^[:alnum:]_-]"
-    lines = matching_lines(root, rev, f"(^|{edge})({escaped})($|{edge})")
     if lines is None:
         return None
     found: dict[str, set[str]] = {}
