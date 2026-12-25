@@ -3,14 +3,11 @@
   "schedules": [
     {
       "total": 17,
-      "prs": 0
+      "prs": 1
     }
   ],
   "gates": {},
   "rules": {
-    "Clock in tests": {
-      "test/src/storage/storage_strategy_test.dart:N reads the real clock (DateTime.now); `withClock` and `fakeAsync` never change it, so read `clock.now()`": 2
-    },
     "Cross-provider MCP drift": {
       "server `dart` differs across providers (...)": 6
     },
@@ -22,7 +19,6 @@
       "example/lib/demo/demo_button.dart:N: a screen sets direct styling (Padding(); use a library widget instead": 1,
       "example/lib/demo/operation_message.dart:N: a screen sets direct styling (Padding(); use a library widget instead": 1,
       "example/lib/demo/storage_initialization.dart:N: a screen sets direct styling (Padding(); use a library widget instead": 1,
-      "hard-eng.gates.json: ui_library is missing or empty. UI-LIBRARY.md already names example/lib/core/widgets/**. Add shipping \"ui_library\": [\"example/lib/core/widgets/**\"], the folder of the shared parts; screens stay outside it": 1,
       "the DESIGN.md colour #NaN is missing from the token files": 1
     }
   }
