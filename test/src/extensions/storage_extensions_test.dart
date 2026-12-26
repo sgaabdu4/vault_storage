@@ -88,7 +88,7 @@ void main() {
     group('Base64EncodingExtension', () {
       test('should encode bytes to base64 string correctly', () async {
         final bytes = utf8.encode('Hello World');
-        final result = bytes.encodeBase64();
+        final result = bytes.encodeBase64SafelySync(context: 'test round trip');
 
         expect(result, isA<String>());
         // Test that we can decode it back
@@ -528,7 +528,7 @@ void main() {
       final bytes = utf8.encode(originalData);
 
       // Encode to base64
-      final base64String = bytes.encodeBase64();
+      final base64String = bytes.encodeBase64SafelySync(context: 'test round trip');
       expect(base64String, isA<String>());
 
       // Decode back to bytes
