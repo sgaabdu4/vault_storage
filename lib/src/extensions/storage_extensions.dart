@@ -85,9 +85,6 @@ extension Base64EncodingExtension on List<int> {
       Error.throwWithStackTrace(Base64EncodeError(context, e), stackTrace);
     }
   }
-
-  /// Legacy method for backwards compatibility - encodes bytes to a base64Url string
-  String encodeBase64() => base64Url.encode(this);
 }
 
 /// Extension on Maps to provide safer access to file metadata
