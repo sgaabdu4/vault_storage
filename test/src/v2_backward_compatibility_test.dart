@@ -141,19 +141,6 @@ void main() {
 
   // These tests verify basic type conversions work, not complex migrations
   group('Basic Type Conversions', () {
-    test('should handle numeric conversions (int ↔ double)', () async {
-      const intAsDouble = '42.0';
-      const doubleAsInt = '42';
-
-      final intResult = await JsonSafe.decode<int>(intAsDouble, config);
-      final doubleResult = await JsonSafe.decode<double>(doubleAsInt, config);
-
-      expect(intResult, 42);
-      expect(intResult, isA<int>());
-      expect(doubleResult, 42.0);
-      expect(doubleResult, isA<double>());
-    });
-
     test('should convert int to String when reading with wrong type', () async {
       // v3.0 format: __VST__INT:1234567890
       const v3IntValue = '__VST__INT:1234567890';

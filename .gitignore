@@ -45,12 +45,7 @@ example/windows
 example/web
 example/README.md
 
-.codebase-memory/*
 docs/*
-.git/
-__pycache__/
-.coverage
-.coverage.*
 
 # Local session cache used by the current Hard Eng runtime.
 .hard-eng/

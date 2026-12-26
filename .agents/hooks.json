@@ -3,8 +3,8 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 \"$(git rev-parse --show-toplevel)/.hooks/hard-eng.py\" session agy",
-        "timeout": 60
+        "command": "\"$(git rev-parse --show-toplevel)/.he/hard-eng\" hook",
+        "timeout": 10
       }
     ],
     "PreToolUse": [
@@ -13,8 +13,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.hooks/polling.py\" 2>/dev/null || true",
-            "timeout": 5
+            "command": "\"$(git rev-parse --show-toplevel)/.he/hard-eng\" hook",
+            "timeout": 10
           }
         ]
       }
@@ -22,8 +22,8 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 \"$(git rev-parse --show-toplevel)/.hooks/hard-eng.py\" stop agy",
-        "timeout": 3600
+        "command": "\"$(git rev-parse --show-toplevel)/.he/hard-eng\" hook",
+        "timeout": 40
       }
     ]
   }

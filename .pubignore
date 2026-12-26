@@ -48,10 +48,11 @@ example/README.md
 
 # Repository-only files
 test/fixtures/
-.codebase-memory/
 docs/
 .github/
-hard-eng.gates.json
+hard-eng.json
+hard-eng.old.json
+.he/
 PRODUCT.md
 .claude/
 .codex/
@@ -59,9 +60,6 @@ PRODUCT.md
 AGENTS.md
 CLAUDE.md
 .agents/
-.hooks/
 .mcp.json
 .dart-decimaterc.json
-.semgrepignore
 DESIGN.md
-PLAN.md

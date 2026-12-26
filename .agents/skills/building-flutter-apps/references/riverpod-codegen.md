@@ -124,6 +124,18 @@ Future<List<Product>> productsByCategory(Ref ref, String category) async {
   return repo.fetchByCategory(category);
 }
 
+// Users come back to the same key: keep each loaded key for a fixed time, then free it.
+// Take the link after the fetch, so a failure is never cached.
+@riverpod
+Future<Product> cachedProduct(Ref ref, String id) async {
+  final product = await ref.read(productRepositoryProvider).fetchById(id);
+  if (!ref.mounted) return product;
+  final link = ref.keepAlive();
+  final timer = Timer(const Duration(minutes: 5), link.close);
+  ref.onDispose(timer.cancel);
+  return product;
+}
+
 // Class-based with parameters
 @riverpod
 class ProductEditorNotifier extends _$ProductEditorNotifier {
@@ -329,7 +341,7 @@ Use `tsx.get` instead of `ref.read` inside mutations — keeps provider alive un
 > `persist(...)` (`package:flutter_riverpod/experimental/persist.dart`) +
 > `riverpod_sqflite` = published, experimental (breaking changes possible
 > without a major version). Default local persistence = Hive CE
-> ([hive-persistence.md](hive-persistence.md)) → R10 keeps storage calls in
+> ([hive-persistence.md](hive-persistence.md)) → storage calls stay in
 > local datasources behind repositories. Add `riverpod_sqflite` only when the
 > feature accepts the experimental API.
 

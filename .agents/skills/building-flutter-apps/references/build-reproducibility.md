@@ -5,7 +5,6 @@
 1. External contract = installed version + official primary docs; memory + cached runner state = no proof.
 2. Build proof = tracked-only clean checkout on the target OS; developer cache + ignored outputs = no proof.
 3. Workflow replacement = preserve every applicable step from the last green path + assert step presence/order per consuming lane.
-4. Windows installer/updater work = read the directly routed `windows-installer-pipeline.md`; this reference owns cross-platform build reproducibility only.
 
 ## Generated source
 

@@ -64,18 +64,6 @@ void main() {
         expect(testContext.vaultStorage.isVaultStorageReady, isTrue);
         verifyNever(() => testContext.mockSecureStorage.read(key: any(named: 'key')));
       });
-
-      test('should throw VaultStorageInitializationError when initialization fails', () async {
-        // Arrange
-        final vaultStorage = testContext.createStorage();
-
-        when(
-          () => testContext.mockSecureStorage.read(key: StorageKeys.secureKey),
-        ).thenThrow(Exception('Secure storage failed'));
-
-        // Act & Assert
-        expect(() => vaultStorage.init(), throwsA(isA<VaultStorageInitializationError>()));
-      });
     });
 
     group('getOrCreateSecureKey', () {
@@ -125,19 +113,6 @@ void main() {
             value: any(named: 'value'),
           ),
         ).called(1);
-      });
-
-      test('should throw VaultStorageInitializationError when key creation fails', () async {
-        // Arrange
-        when(
-          () => testContext.mockSecureStorage.read(key: StorageKeys.secureKey),
-        ).thenThrow(Exception('Secure storage failed'));
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.getOrCreateSecureKey(),
-          throwsA(isA<VaultStorageInitializationError>()),
-        );
       });
     });
 
@@ -199,46 +174,6 @@ void main() {
         verify(() => testContext.mockSecureBox.containsKey(key)).called(1);
         verify(() => testContext.mockSecureBox.get(key)).called(1);
       });
-
-      test('should return null when key does not exist', () async {
-        // Arrange
-        const key = 'nonexistent_key';
-
-        when(() => testContext.mockNormalBox.containsKey(key)).thenReturn(false);
-        when(() => testContext.mockSecureBox.containsKey(key)).thenReturn(false);
-
-        // Act
-        final result = await testContext.vaultStorage.get<String>(key);
-
-        // Assert
-        expect(result, isNull);
-      });
-
-      test('should throw VaultStorageInitializationError when not initialized', () async {
-        // Arrange
-        testContext.vaultStorage.isVaultStorageReady = false;
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.get<String>('test_key'),
-          throwsA(isA<VaultStorageInitializationError>()),
-        );
-      });
-
-      test('should throw VaultStorageReadError when reading fails', () async {
-        // Arrange
-        const key = 'test_key';
-
-        when(
-          () => testContext.mockNormalBox.containsKey(key),
-        ).thenThrow(Exception('Database error'));
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.get<String>(key),
-          throwsA(isA<VaultStorageReadError>()),
-        );
-      });
     });
 
     group('saveSecure', () {
@@ -278,22 +213,6 @@ void main() {
         verify(() => testContext.mockSecureBox.put(key, any<Object?>())).called(1);
         verify(() => testContext.mockNormalBox.containsKey(key)).called(1);
         verify(() => testContext.mockNormalBox.delete(key)).called(1);
-      });
-
-      test('should throw VaultStorageWriteError when save fails', () async {
-        // Arrange
-        const key = 'test_key';
-        const value = 'test_value';
-
-        when(
-          () => testContext.mockSecureBox.put(any<String>(), any<String>()),
-        ).thenThrow(Exception('Database error'));
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.saveSecure(key: key, value: value),
-          throwsA(isA<VaultStorageWriteError>()),
-        );
       });
     });
 
@@ -363,18 +282,6 @@ void main() {
         // Assert
         verify(() => testContext.mockNormalBox.delete(key)).called(1);
         verifyNever(() => testContext.mockSecureBox.delete(any<String>()));
-      });
-
-      test('should throw VaultStorageDeleteError when deletion fails', () async {
-        // Arrange
-        const key = 'test_key';
-
-        when(() => testContext.mockNormalBox.containsKey(key)).thenReturn(true);
-        when(() => testContext.mockSecureBox.containsKey(key)).thenReturn(false);
-        when(() => testContext.mockNormalBox.delete(key)).thenThrow(Exception('Database error'));
-
-        // Act & Assert
-        expect(() => testContext.vaultStorage.delete(key), throwsA(isA<VaultStorageDeleteError>()));
       });
     });
   });

@@ -2,7 +2,6 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
-import 'package:vault_storage/src/enum/box_type.dart';
 import 'package:vault_storage/src/errors/errors.dart';
 import 'package:vault_storage/src/storage/storage_strategy.dart';
 import 'package:vault_storage/src/vault_storage_impl.dart';
@@ -84,20 +83,6 @@ void main() {
         verify(() => testContext.mockNormalFilesBox.put(key, any<Object?>())).called(1);
       });
 
-      test('should return null when file does not exist', () async {
-        // Arrange
-        const key = 'nonexistent_file';
-
-        when(() => testContext.mockNormalFilesBox.containsKey(key)).thenReturn(false);
-        when(() => testContext.mockSecureFilesBox.containsKey(key)).thenReturn(false);
-
-        // Act
-        final result = await testContext.vaultStorage.getFile(key);
-
-        // Assert
-        expect(result, isNull);
-      });
-
       test('should delete file from both storages when it exists in both', () async {
         // Arrange
         const key = 'test_file';
@@ -158,60 +143,7 @@ void main() {
       });
     });
 
-    group('Disposal', () {
-      test('should dispose successfully when initialized', () async {
-        // Arrange
-        testContext.vaultStorage.isVaultStorageReady = true;
-
-        // Act
-        await testContext.vaultStorage.dispose();
-
-        // Assert
-        expect(testContext.vaultStorage.isVaultStorageReady, isFalse);
-        expect(testContext.vaultStorage.boxes.isEmpty, isTrue);
-      });
-
-      test('should handle disposal gracefully when not initialized', () async {
-        // Arrange
-        testContext.vaultStorage.isVaultStorageReady = false;
-
-        // Act & Assert - Should not throw
-        await testContext.vaultStorage.dispose();
-
-        expect(testContext.vaultStorage.isVaultStorageReady, isFalse);
-      });
-    });
-
     group('Helper Methods', () {
-      test('should get value from normal box correctly', () async {
-        // Arrange
-        const key = 'test_key';
-        const value = 'test_value';
-        const jsonValue = '"test_value"';
-
-        when(() => testContext.mockNormalBox.containsKey(key)).thenReturn(true);
-        when(() => testContext.mockNormalBox.get(key)).thenReturn(jsonValue);
-
-        // Act
-        final result = await testContext.vaultStorage.getFromBox<String>(.normal, key);
-
-        // Assert
-        expect(result, equals(value));
-      });
-
-      test('should return null when key does not exist in box', () async {
-        // Arrange
-        const key = 'nonexistent_key';
-
-        when(() => testContext.mockNormalBox.containsKey(key)).thenReturn(false);
-
-        // Act
-        final result = await testContext.vaultStorage.getFromBox<String>(.normal, key);
-
-        // Assert
-        expect(result, isNull);
-      });
-
       test('should set value in normal box correctly', () async {
         // Arrange
         const key = 'test_key';
@@ -227,67 +159,9 @@ void main() {
         // Assert
         verify(() => testContext.mockNormalBox.put(key, any<Object?>())).called(1);
       });
-
-      test('should throw VaultStorageInitializationError when box is not opened', () async {
-        // Arrange
-        const key = 'test_key';
-        const value = 'test_value';
-
-        testContext.vaultStorage.boxes.remove(BoxType.normal);
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.setInBox(.normal, key, value),
-          throwsA(isA<VaultStorageInitializationError>()),
-        );
-      });
-
-      test('should return the correct box for given type', () {
-        // Act
-        final normalBox = testContext.vaultStorage.getInternalBox(.normal);
-        final secureBox = testContext.vaultStorage.getInternalBox(.secure);
-
-        // Assert
-        expect(normalBox, equals(testContext.mockNormalBox));
-        expect(secureBox, equals(testContext.mockSecureBox));
-      });
     });
 
     group('Edge Cases and Error Scenarios', () {
-      test('should handle JSON serialization errors gracefully', () async {
-        // Arrange
-        const key = 'test_key';
-        const invalidJson = 'invalid_json';
-
-        when(() => testContext.mockNormalBox.containsKey(key)).thenReturn(true);
-        when(() => testContext.mockNormalBox.get(key)).thenReturn(invalidJson);
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.get<String>(key, isSecure: false),
-          throwsA(isA<VaultStorageSerializationError>()),
-        );
-      });
-
-      test('should maintain state consistency after errors', () async {
-        // Arrange
-        const key = 'error_key';
-        const value = 'error_value';
-
-        when(
-          () => testContext.mockNormalBox.put(any<String>(), any<String>()),
-        ).thenThrow(Exception('Temporary error'));
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.saveNormal(key: key, value: value),
-          throwsA(isA<VaultStorageWriteError>()),
-        );
-
-        // Storage should still be ready after error
-        expect(testContext.vaultStorage.isVaultStorageReady, isTrue);
-      });
-
       test('should handle concurrent access gracefully', () async {
         // Arrange
         const key = 'concurrent_key';

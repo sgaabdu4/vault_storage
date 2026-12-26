@@ -10,7 +10,7 @@ colors:
 
 ## Overview
 
-`VaultStorage` exposes `IVaultStorage`. `VaultStorageImpl` coordinates Hive boxes, key-value serialization, file metadata and optional mobile security checks. Consumers use the public library exports. Shared example controls are listed in [UI-LIBRARY.md](UI-LIBRARY.md).
+`VaultStorage` exposes `IVaultStorage`. `VaultStorageImpl` coordinates Hive boxes, key-value serialization, file metadata and optional mobile security checks. Consumers use the public library exports.
 
 ## Components
 
@@ -32,4 +32,4 @@ colors:
 
 ## Verification
 
-Native Flutter tests cover storage and the example. `dart run test/browser/browser_coverage.dart` checks browser downloads in isolated headless Chrome, including bytes, MIME types, filenames and cleanup. It maps measured V8 ranges through the Dart compiler source map; Flutter merges this report with native coverage using `--merge-coverage`. Chrome and `lcov` are required for this check.
+Native Flutter tests cover storage and the example. `dart run test/browser/browser_downloads.dart` checks browser downloads in isolated headless Chrome, including bytes, MIME types, filenames and cleanup. It needs Chrome. On GitHub it is the job "Downloads in Chrome".

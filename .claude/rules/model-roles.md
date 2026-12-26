@@ -1,7 +1,7 @@
 # Subagent models by role
 
 - Using subagents is optional; decide per task. These rules apply only when you use them.
-- Model, effort and Codex service-tier defaults live in `.agents/models.json` under `hosts.<host>` (with optional machine-local overlay at `~/.config/hard-eng/models.json` or `$XDG_CONFIG_HOME/hard-eng/models.json`).
+- Model, effort and Codex service-tier defaults live in `.agents/models.json` under `hosts.<host>`.
 - Role split:
   - `reasoning`: planning, research needing judgment, investigation and review subagents.
   - `implementation`: writing or changing code, mechanical edits and carrying out an agreed plan.
