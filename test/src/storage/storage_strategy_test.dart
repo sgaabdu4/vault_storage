@@ -24,7 +24,10 @@ void main() {
     });
 
     test('should identify complex objects as json storable', () {
-      expect(StorageStrategyHelper.determineStrategy(DateTime.now()), equals(StorageStrategy.json));
+      expect(
+        StorageStrategyHelper.determineStrategy(DateTime.utc(2026)),
+        equals(StorageStrategy.json),
+      );
       expect(StorageStrategyHelper.determineStrategy({1, 2}), equals(StorageStrategy.json));
       expect(StorageStrategyHelper.determineStrategy(Object()), equals(StorageStrategy.json));
     });
@@ -58,7 +61,7 @@ void main() {
     });
 
     test('should identify mixed valid/invalid structures correctly', () {
-      final mixed = [1, 2, DateTime.now()];
+      final mixed = [1, 2, DateTime.utc(2026)];
       expect(StorageStrategyHelper.determineStrategy(mixed), equals(StorageStrategy.json));
     });
   });

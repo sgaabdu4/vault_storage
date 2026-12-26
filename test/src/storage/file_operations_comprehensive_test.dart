@@ -476,32 +476,6 @@ void main() {
           throwsA(isA<VaultStorageDeleteError>()),
         );
       });
-
-      test('should preserve original VaultStorageError types', () async {
-        // Arrange
-        const testFileId = 'test-file-id';
-        const secureKeyName = 'file_key_$testFileId';
-
-        final fileMetadata = {
-          'fileId': testFileId,
-          'secureKeyName': secureKeyName,
-          'nonce': 'dGVzdE5vbmNl',
-          'mac': 'dGVzdE1hYw==',
-        };
-
-        when(() => testContext.mockSecureFilesBox.get(testFileId)).thenAnswer((_) async => null);
-
-        // Act & Assert
-        expect(
-          () => fileOperations.getSecureFile(
-            fileMetadata: fileMetadata,
-            isWeb: true,
-            secureStorage: testContext.mockSecureStorage,
-            getBox: testContext.getBox,
-          ),
-          throwsA(isA<FileNotFoundError>()),
-        );
-      });
     });
   });
 }

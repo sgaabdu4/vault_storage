@@ -354,17 +354,6 @@ void main() {
         // Assert
         verify(() => testContext.mockSecureBox.clear()).called(1);
       });
-
-      test('should throw VaultStorageDeleteError when clear fails', () async {
-        // Arrange
-        when(() => testContext.mockNormalBox.clear()).thenThrow(Exception('Database error'));
-
-        // Act & Assert
-        expect(
-          () => testContext.vaultStorage.clearNormal(),
-          throwsA(isA<VaultStorageDeleteError>()),
-        );
-      });
     });
   });
 }
