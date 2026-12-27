@@ -164,6 +164,8 @@ final storage = VaultStorage.create();
 await storage.init();
 ```
 
+`VaultStorage.create(storageDirectory: ...)` names the folder for the data, passed to `Hive.initFlutter`.
+
 ## Production Notes
 
 No software guarantees absolute security. Audit independently before deploying with sensitive data.
