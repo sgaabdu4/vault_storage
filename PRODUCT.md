@@ -18,7 +18,7 @@ Store and retrieve app data locally with clear secure and normal operations, con
 
 - Not remote storage, synchronization, backup, or account management.
 - Runtime jailbreak and tampering checks apply only to Android and iOS.
-- Release 5.x requires Dart 3.10 or later and Flutter 3.38 or later.
+- Release 6.x requires Dart 3.10 or later and Flutter 3.38 or later.
 
 ## Success
 
