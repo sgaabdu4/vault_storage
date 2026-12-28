@@ -690,7 +690,7 @@ await vaultStorage.delete('api_key');
 // Clear storages
 await vaultStorage.clearNormal();
 await vaultStorage.clearSecure();
-await vaultStorage.clearAll(); // everything, with files and the master key
+await vaultStorage.clearAll(); // everything, with files; the master key stays
 
 // Inspect keys
 final keys = await vaultStorage.keys(includeFiles: true);
