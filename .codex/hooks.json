@@ -32,6 +32,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel)/.he/hard-eng\" hook",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
