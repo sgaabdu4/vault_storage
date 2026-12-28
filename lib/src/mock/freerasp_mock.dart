@@ -74,20 +74,6 @@ class ThreatCallback {
     this.onDevMode,
     this.onAdbEnabled,
     this.onMultiInstance,
-    this.onJailbreak,
-    this.onDebuggerAttached,
-    this.onHooksDetected,
-    this.onTampered,
-    this.onEmulator,
-    this.onDeviceBinding,
-    this.onUntrustedInstaller,
-    this.onScreenCaptureDetected,
-    this.onObfuscationIssues,
-    this.onMalware,
-    this.onDeviceID,
-    this.onPasscodeDisabled,
-    this.onPasscodeChange,
-    this.onBiometryChange,
     this.onAutomation,
   });
 
@@ -132,48 +118,6 @@ class ThreatCallback {
 
   /// Multi instance callback
   final VoidCallback? onMultiInstance;
-
-  /// Jailbreak callback (legacy)
-  final VoidCallback? onJailbreak;
-
-  /// Debugger attached callback (legacy)
-  final VoidCallback? onDebuggerAttached;
-
-  /// Hooks detected callback (legacy)
-  final VoidCallback? onHooksDetected;
-
-  /// Tampered callback (legacy)
-  final VoidCallback? onTampered;
-
-  /// Emulator callback (legacy)
-  final VoidCallback? onEmulator;
-
-  /// Device binding callback (legacy)
-  final VoidCallback? onDeviceBinding;
-
-  /// Untrusted installer callback (legacy)
-  final VoidCallback? onUntrustedInstaller;
-
-  /// Screen capture detected callback (legacy)
-  final VoidCallback? onScreenCaptureDetected;
-
-  /// Obfuscation issues callback (legacy)
-  final VoidCallback? onObfuscationIssues;
-
-  /// Malware callback (legacy)
-  final VoidCallback? onMalware;
-
-  /// Device ID callback (legacy)
-  final VoidCallback? onDeviceID;
-
-  /// Passcode disabled callback (legacy)
-  final VoidCallback? onPasscodeDisabled;
-
-  /// Passcode change callback (legacy)
-  final VoidCallback? onPasscodeChange;
-
-  /// Biometry change callback (legacy)
-  final VoidCallback? onBiometryChange;
 
   /// Automation callback
   final VoidCallback? onAutomation;

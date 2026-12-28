@@ -1,3 +1,7 @@
+## [6.0.1] - 2026-12-28
+### Fixed
+- **Storage could not be opened again after `clearAll()`.** It deleted the master key while the open storage went on writing with it. The next `init()` made a new key and threw `VaultStorageInitializationError`, at every start from then on. `clearAll()` now keeps the master key. The data it protected is still deleted. Code that calls `dispose()` and `init()` after `clearAll()` keeps working, with the same key.
+
 ## [6.0.0] - 2026-11-16
 ### Breaking changes
 This release has nine breaking changes. Each one has a migration step below.

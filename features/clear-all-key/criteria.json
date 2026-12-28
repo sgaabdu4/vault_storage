@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "outcome": "An app can open its storage again after clearAll and a restart.",
+  "scope": "clearAll keeps the master key and still deletes all data. Callbacks of the freeRASP stand-in that nothing passes go. A storage that an earlier version broke stays an error. The version becomes 6.0.1, and a merge publishes it.",
+  "undo": "Revert this request and publish the next version. A published version stays on pub.dev; it can only be retracted.",
+  "criteria": [
+    {
+      "id": "open-after-clear",
+      "text": "What is saved after clearAll is there at the next start.",
+      "proof": {
+        "kind": "regression",
+        "file": "test/src/clear_all_restart_test.dart",
+        "test": "what is saved after clearAll is there at the next start",
+        "fixes": [
+          "lib/src/vault_storage_impl.dart"
+        ],
+        "same_cause": "clearAll was the only place that deleted the master key; found by a search for secureKey in lib."
+      }
+    },
+    {
+      "id": "two-clears",
+      "text": "Two calls of clearAll at once, with a save between them, keep the storage readable.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/clear_all_restart_test.dart",
+        "test": "two calls of clearAll at once and a save between them keep the storage readable"
+      }
+    },
+    {
+      "id": "stop-in-clear",
+      "text": "An app that stops during clearAll starts again.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/clear_all_restart_test.dart",
+        "test": "an app that stops at any moment of clearAll starts again"
+      }
+    },
+    {
+      "id": "stand-in",
+      "text": "The stand-in for freeRASP starts without reporting a threat.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/mock/platform_fallbacks_test.dart",
+        "test": "unsupported security runtime starts without reporting a false threat"
+      }
+    },
+    {
+      "id": "old-data",
+      "text": "Data that version 5 stored is still read.",
+      "proof": {
+        "kind": "pin",
+        "file": "test/src/v5_data_compatibility_test.dart",
+        "test": "reads the plain values"
+      }
+    }
+  ]
+}
