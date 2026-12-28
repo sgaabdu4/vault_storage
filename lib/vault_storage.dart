@@ -22,11 +22,20 @@ export 'src/security/vault_security_config.dart';
 /// Creates a new instance of [IVaultStorage].
 abstract final class VaultStorage {
   /// Creates a new vault storage instance.
+  ///
+  /// With [startEmptyIfKeyIsLost], an iPhone or Android phone whose master key is lost starts with
+  /// empty secure storage, in place of an error at each start. The app no longer sees the secure
+  /// data that it had. Turn it on only when a server holds that data, and when all of this holds:
+  /// - no other code writes to the two encrypted boxes of this package, `secure_box` and
+  ///   `secure_files_box`,
+  /// - only one Flutter engine or isolate opens this storage,
+  /// - all objects are created with the same setting of this option.
   static IVaultStorage create({
     VaultSecurityConfig? securityConfig,
     List<BoxConfig>? customBoxes,
     String? storageDirectory,
     VaultStorageConfig config = const VaultStorageConfig(),
+    bool startEmptyIfKeyIsLost = false,
   }) => VaultStorageImpl(
     secureStorage: const FlutterSecureKeyStore(),
     uuid: const UuidIdGenerator(),
@@ -35,5 +44,6 @@ abstract final class VaultStorage {
     customBoxes: customBoxes,
     storageDirectory: storageDirectory,
     config: config,
+    startEmptyIfKeyIsLost: startEmptyIfKeyIsLost,
   );
 }

@@ -21,11 +21,13 @@ import 'package:vault_storage/src/mock/freerasp_mock.dart'
 import 'package:vault_storage/src/security/security_exceptions.dart';
 import 'package:vault_storage/src/security/vault_security_config.dart';
 import 'package:vault_storage/src/storage/file_metadata_keys.dart';
+import 'package:vault_storage/src/storage/lost_key_files.dart';
 import 'package:vault_storage/src/storage/storage_strategy.dart';
 import 'package:vault_storage/src/storage/stored_file_keys.dart';
 import 'package:vault_storage/src/storage/stored_value_adapter.dart';
 import 'package:vault_storage/src/storage/vault_storage_adapter_registry.dart';
 import 'package:vault_storage/src/utils/concurrency.dart';
+import 'package:vault_storage/src/utils/in_turn.dart';
 
 part 'vault_storage_impl_boxes.dart';
 part 'vault_storage_impl_files.dart';
@@ -33,6 +35,10 @@ part 'vault_storage_impl_init.dart';
 part 'vault_storage_impl_security.dart';
 
 const _customBoxReadConcurrency = 4;
+
+/// Starts that may rename files wait for each other, over all objects. The next one then finds the
+/// stored key and the open boxes, and has nothing to rename.
+final InTurn _startsInTurn = .new();
 
 /// Simple, secure storage implementation for Flutter apps.
 class VaultStorageImpl implements IVaultStorage {
@@ -43,6 +49,7 @@ class VaultStorageImpl implements IVaultStorage {
   final List<BoxConfig> _customBoxConfigs;
   final String? _storageDirectory;
   final VaultStorageConfig _config;
+  final bool _startEmptyIfKeyIsLost;
 
   @visibleForTesting
   VaultStorageConfig get config => _config;
@@ -76,6 +83,7 @@ class VaultStorageImpl implements IVaultStorage {
     List<BoxConfig>? customBoxes,
     String? storageDirectory,
     VaultStorageConfig config = const VaultStorageConfig(),
+    bool startEmptyIfKeyIsLost = false,
   }) : _secureStorage = secureStorage,
        _uuid = uuid,
        _fileOperations = fileOperations,
@@ -85,7 +93,8 @@ class VaultStorageImpl implements IVaultStorage {
          null => const <BoxConfig>[],
        },
        _storageDirectory = storageDirectory,
-       _config = config;
+       _config = config,
+       _startEmptyIfKeyIsLost = startEmptyIfKeyIsLost;
 
   @override
   Future<void> init() {

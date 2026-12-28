@@ -106,8 +106,8 @@ jobs:
         with:
           flutter-version: "3.50.4"
           cache: true
-      - name: Run the secrecy tests in Chrome
-        run: flutter test --platform chrome test/src/error_message_secrecy_test.dart
+      - name: Run the secrecy and lost key tests in Chrome
+        run: flutter test --platform chrome test/src/error_message_secrecy_test.dart test/src/storage/lost_key_files_test.dart
 
   pana:
     name: Package Analysis (PANA)
