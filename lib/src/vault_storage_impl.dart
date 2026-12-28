@@ -260,9 +260,7 @@ class VaultStorageImpl implements IVaultStorage {
       // File content goes first, then the metadata boxes
       await clearAllFilesInBox(.normalFiles, isSecure: false);
       await clearAllFilesInBox(.secureFiles, isSecure: true);
-
-      // Delete the master encryption key since we're doing a complete wipe
-      await _secureStorage.delete(key: StorageKeys.secureKey);
+      // The master key stays: the open boxes go on writing with it, and no data is left under it.
     } catch (e, stackTrace) {
       if (e is VaultStorageError) rethrow;
       Error.throwWithStackTrace(
