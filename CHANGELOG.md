@@ -1,3 +1,7 @@
+## [6.1.0] - 2026-12-29
+### Added
+- `VaultStorage.create(startEmptyIfKeyIsLost: true)` lets an iPhone or Android phone whose master key is lost start with empty secure storage, in place of an error at each start. The app no longer sees the secure data that it had, so turn it on only when a server holds that data. It is off by default, and without it nothing changes. Read the conditions in "Start empty when the key is lost" in the README first.
+
 ## [6.0.1] - 2026-12-28
 ### Fixed
 - **Storage could not be opened again after `clearAll()`.** It deleted the master key while the open storage went on writing with it. The next `init()` made a new key and threw `VaultStorageInitializationError`, at every start from then on. `clearAll()` now keeps the master key. The data it protected is still deleted. Code that calls `dispose()` and `init()` after `clearAll()` keeps working, with the same key.
