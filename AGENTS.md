@@ -8,7 +8,7 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 
 Before a step, run `hard-eng read <guide>` one time (no `hard-eng` on the PATH? Type `.he/hard-eng`):
 
-- plan: more than documents that is over 3 files or 20 lines, has an added, deleted or renamed file, drops a test line, or touches settings, a script, lock file, migration or agent instruction.
+- plan: more than documents that is over 3 files or 20 lines, has an added, deleted or renamed file, shortens a test file, or touches settings, a script, lock file, migration or agent instruction. Test files that only gain lines do not count, new ones too.
 - build: before the first edit. screens: a page, pop-up or card. web: a web page. makers: Supabase, Appwrite. ai-calls: a call to a model.
 - ship: before the review and the pull request. learn: a failure came twice or the person corrected you. helpers: before you start another agent.
 
@@ -17,9 +17,8 @@ Checks (`<commit>` is `origin/<base branch>`):
 - `hard-eng check --base <commit>`: the turn-end check: format, lint, types, switch-offs, rules, secrets, packages, dead code, React, design, workflows, shell, styles, by the kind of project. It runs no test.
 - `hard-eng verify --base <commit>`: runs the tests that the change reaches.
 - `hard-eng format --base <commit>`: formats the changed files.
-- `hard-eng help`: every command.
 
-<!-- hard-eng:end sha256:7a8ad2a4b0c3aa06 -->
+<!-- hard-eng:end sha256:6a38c323163c9577 -->
 
 # Repository Rules
 
