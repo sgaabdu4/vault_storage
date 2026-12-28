@@ -1,71 +1,14 @@
 # Vault Storage
 
-Secure, fast key-value and file storage for Flutter. Built on Hive and flutter_secure_storage with AES-GCM encryption, full web support, and background isolates for heavy crypto work.
+Secure, fast key-value and file storage for Flutter. Built on Hive and flutter_secure_storage, with AES-256 encryption, full web support, and background isolates for heavy work.
 
-**v6.0.0**: Nine breaking changes, each with a migration step in the [migration guide](#migration-guide-5x---60) and the CHANGELOG. Requires `freerasp` 9, which needs Android Gradle Plugin 8.3 or newer.
+**v6.0.0** has nine breaking changes, each with a step in the [migration guide](#migration-guide-5x---60) and before and after code in the CHANGELOG. It requires `freerasp` 9, which needs Android Gradle Plugin 8.3 or newer.
 
-**v4.0.0**: Binary TypeAdapter storage — each entry drops from ~36 bytes of wrapper overhead to 2 bytes, yielding ~30-50% faster key-value reads/writes. Web files stored as `Uint8List` (no base64 round-trip). Fully automatic — no code changes needed. Downgrade from v4.x to v3.x is not supported.
-
-**v3.0.0**: 20-50x faster List and Map operations via native storage. Automatic migration from v2.x, no breaking changes.
-
-**v2.3.0**: Custom boxes for multi-tenant apps and data isolation.
-
-**v2.2.0**: Optional FreeRASP integration — jailbreak detection and runtime security monitoring.
-
-### Migration Benefits
-
-One package replaces the multi-package dance:
-
-#### Before (Multiple Packages)
-```dart
-// Managing 4+ different packages with different APIs
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:hive_flutter/hive_flutter.dart';
-import 'package:path_provider/path_provider.dart';
-
-// Complex initialization
-await Hive.initFlutter();
-final normalBox = await Hive.openBox('normal');
-final secureStorage = FlutterSecureStorage();
-final prefs = await SharedPreferences.getInstance();
-
-// Different APIs for each storage type
-prefs.setString('theme', 'dark');                    // SharedPreferences API
-normalBox.put('cache', data);                        // Hive API  
-await secureStorage.write(key: 'token', value: jwt); // Secure Storage API
-
-// Manual file handling with encryption
-final dir = await getApplicationDocumentsDirectory();
-final file = File('${dir.path}/encrypted_file.dat');
-// ...custom encryption logic...
-```
-
-#### After (Vault Storage)
-```dart
-import 'package:vault_storage/vault_storage.dart';
-
-// Single initialization
-final storage = VaultStorage.create();
-await storage.init();
-
-// Unified API for all storage needs
-await storage.saveNormal(key: 'theme', value: 'dark');
-await storage.saveNormal(key: 'cache', value: data);
-await storage.saveSecure(key: 'token', value: jwt);
-await storage.saveSecureFile(
-  key: 'document',
-  fileBytes: bytes,
-  originalFileName: 'file.pdf',
-);
-```
-
-One API replaces four packages. Encryption is built in. Error handling is consistent across all storage types, and web works without extra platform logic.
+Data from v2.x and v3.x is read automatically. After new entries are written, a downgrade is not supported: v4 and later to v3.x, or v3.x to v2.x.
 
 ## Table of Contents
 
 - [Features](#features)
-- [Use Cases](#use-cases)
 - [Security Features](#security-features)
 - [Production Notes](#production-notes)
 - [Getting Started](#getting-started)
@@ -74,33 +17,26 @@ One API replaces four packages. Encryption is built in. Error handling is consis
 - [Quick Start](#quick-start)
 - [Platform Setup](#platform-setup)
 - [Usage](#usage)
-- [Performance Tuning](#performance-tuning)
 - [Error Handling](#error-handling)
+- [Storage Management](#storage-management)
+- [Performance Tuning](#performance-tuning)
 - [Troubleshooting](#troubleshooting)
 - [Platform Support](#platform-support)
 
 ## Features
 
 - **Clear-intent API**: `saveSecure`, `saveNormal`, `get`, `delete`, `clear` — plus `keys()` to list stored keys by type
-- **Smart lookups**: `get()` checks normal first, then secure; constrain with `isSecure` or `box`
-- **AES-GCM 256-bit file encryption** and normal file storage, unified API across all platforms
+- **Smart lookups**: `get()` finds a key in normal, secure, and custom boxes; constrain with `isSecure` or `box`
+- **AES-256 encryption**: AES-GCM for secure files, Hive's AES-CBC cipher for secure key-value data and encrypted custom boxes
+- **Normal and secure file storage** with one API across all platforms
 - **Optional runtime security**: FreeRASP integration detects jailbreaks, rooting, debugging, and tampering (Android/iOS)
 - **Web compatible**: Native file system on devices; web stores bytes in Hive with auto-download on retrieval
-- **Background processing**: Crypto, JSON, and base64 offloaded to isolates for large payloads; chunked encryption for big files
+- **Background processing**: File encryption, and large JSON and base64 work, run in isolates; chunked encryption for big files
 - **Configurable thresholds**: Tune isolate cutoffs via `VaultStorageConfig`
-- **Custom boxes**: Isolated storage per tenant, feature, or data lifecycle (v2.3.0+)
+- **Custom boxes**: Isolated storage per tenant, feature, or data lifecycle
 - **Typed errors**: `VaultStorageError` subclasses for every failure mode
-- **97.5% test coverage**
 
 Works with any state management solution or none.
-
-## Use Cases
-
-Vault Storage fits any app that stores sensitive data locally. Healthcare apps can encrypt patient records and medical images at rest. Financial apps can protect auth tokens, transaction records, and payment credentials. Enterprise apps can isolate per-tenant data, encrypt API keys, and maintain audit trails with tamper detection.
-
-Consumer apps benefit too: password managers, messaging apps caching encrypted media, and personal vaults for IDs and certificates. On Android and iOS, FreeRASP blocks access on jailbroken or rooted devices.
-
-The same API works across mobile, web, and desktop. Files of any size stream through chunked encryption without blocking the UI. Offline-first architectures get local encryption with no server dependency.
 
 ## Security Features
 
@@ -145,8 +81,6 @@ final storage = VaultStorage.create(
   ),
 );
 
-// Initialize storage
-// Note: Security features only work on Android and iOS
 await storage.init();
 
 // Use normally - security runs automatically in background
@@ -155,36 +89,15 @@ await storage.saveSecure(key: 'api_key', value: 'secret');
 
 ### Security Configuration Options
 
-#### Development Mode
+| Configuration | Blocks | Logs threats |
+| --- | --- | --- |
+| `VaultSecurityConfig.development(...)` | Nothing | Yes |
+| `VaultSecurityConfig.production(...)` | Jailbreak, tampering, hooks, debugging, unofficial stores | No |
+| `VaultSecurityConfig(...)` | Jailbreak, tampering and hooks, unless you change it | Off by default |
 
-```dart
-final devConfig = VaultSecurityConfig.development(
-  watcherMail: 'dev@mycompany.com',
-  threatCallbacks: {
-    SecurityThreat.jailbreak: () => print('Jailbreak detected in dev'),
-  },
-);
-// - Blocks nothing by default
-// - Logs all threats
-// - Allows debugging and emulators
-// - Only works on Android and iOS
-```
+The plain `VaultSecurityConfig(...)` watches nothing until you set `enableRaspProtection: true`.
 
-#### Production Mode
-
-```dart
-final prodConfig = VaultSecurityConfig.production(
-  watcherMail: 'security@mycompany.com',
-  threatCallbacks: {
-    SecurityThreat.jailbreak: () => showSecurityWarning(),
-    SecurityThreat.tampering: () => exit(0),
-  },
-);
-// - Blocks jailbreak, tampering, unofficial stores
-// - Minimal logging
-// - Strict security posture
-// - Only works on Android and iOS
-```
+`development` and `production` take the same callbacks and app identifiers. `watcherMail` is required for `production`.
 
 #### Custom Configuration
 
@@ -210,27 +123,15 @@ final customConfig = VaultSecurityConfig(
     // ... handle other threats as needed
   },
 );
-// Note: Only effective on Android and iOS platforms
 ```
 
 ### Security Error Handling
 
-When a blocked threat is detected:
+After a jailbreak, tampering, debugging, hooks, emulator, or unofficial store threat, `saveSecure`, `saveSecureFile`, `clearSecure`, and `clearAll` throw a `SecurityThreatException` if any `blockOn` option is on, also when the option of that one threat is off. Reads and normal writes are not blocked. To react to one kind of threat, use `threatCallbacks`.
 
 ```dart
 try {
   await storage.saveSecure(key: 'sensitive_data', value: data);
-} on JailbreakDetectedException {
-  showDialog(
-    context: context,
-    builder: (_) => AlertDialog(
-      title: Text('Security Warning'),
-      content: Text('This device appears to be jailbroken. Some features may be limited.'),
-    ),
-  );
-} on TamperingDetectedException {
-  // App has been modified - consider exiting
-  exit(0);
 } on SecurityThreatException catch (e) {
   print('Security threat detected: ${e.threatType} - ${e.message}');
 }
@@ -265,11 +166,11 @@ final storage = VaultStorage.create();
 await storage.init();
 ```
 
-Security config is safe to include on all platforms. Android and iOS get full monitoring; macOS, Windows, Linux, and web operate normally without it. One codebase, no conditional logic.
+`VaultStorage.create(storageDirectory: ...)` names the folder for the data, passed to `Hive.initFlutter`.
 
 ## Production Notes
 
-Vault Storage uses AES-GCM 256-bit encryption and follows security best practices, but no software guarantees absolute security. Audit independently before deploying with sensitive data.
+No software guarantees absolute security. Audit independently before deploying with sensitive data.
 
 - Verify your implementation meets your regulatory requirements (GDPR, HIPAA, PCI DSS, etc.)
 - Secure storage quality varies by platform — test encryption and decryption in your target environment
@@ -312,18 +213,6 @@ Nine breaking changes. The CHANGELOG lists each one with before and after code.
 
 This release drops `BoxType` and `Either`, simplifying the API surface.
 
-### Why this change?
-
-- `saveSecure`, `saveNormal`, and `get(..., isSecure)` name intent explicitly and reduce misuse
-- Typed `VaultStorageError` exceptions replace `Either`-based handling
-- Dropping `BoxType` decouples callers from storage internals
-- A key-based file API (with web auto-download) replaces metadata maps
-- A smaller surface simplifies internal optimization and future changes
-
-**Trade-offs** (considered acceptable):
-- Exceptions require `try/catch` instead of `.fold()` patterns
-- Web downloads use a default filename rather than app-controlled names in this API
-
 1) Initialisation and errors
 - Before: `await storage.init()` returned `Either`, handled via `.fold()`
 - After: `await storage.init()` throws on failure. Use try/catch.
@@ -352,11 +241,6 @@ This release drops `BoxType` and `Either`, simplifying the API surface.
 - Before: `Either<StorageError, T>` results
 - After: methods throw `VaultStorageError` subclasses (`VaultStorageReadError`, `VaultStorageWriteError`, etc.)
 
-5) Performance and internals
-- Large JSON/base64 handled via isolates; thresholds configurable in `VaultStorageConfig`
-- Large secure files use streaming encryption
-- More aggressive Hive compaction
-
 See CHANGELOG for full details.
 
 ## Quick Start
@@ -373,7 +257,7 @@ await storage.init();
 await storage.saveSecure(key: 'api_key', value: 'my_secret_key');
 await storage.saveNormal(key: 'theme', value: 'dark');
 
-// Read values (normal first, then secure)
+// Read values from any box
 final token = await storage.get<String>('api_key');
 final theme = await storage.get<String>('theme');
 
@@ -382,12 +266,14 @@ final secureOnly = await storage.get<String>('api_key', isSecure: true);
 final normalOnly = await storage.get<String>('theme', isSecure: false);
 ```
 
+Without `isSecure` or `box`, `get()` searches normal, secure, and custom boxes. A key found in more than one throws `AmbiguousKeyError`. `saveSecure` removes a normal value with the same key.
+
 The factory returns `IVaultStorage`, hiding implementation details. App code
 should not import `package:hive_ce/hive.dart` or any `package:vault_storage/src/...`
 files for vault_storage internals; `VaultStorage.create()` and `init()` own
 adapter registration and box setup.
 
-### Custom Boxes (v2.3.0+)
+### Custom Boxes
 
 Create isolated storage boxes for multi-tenancy or feature separation:
 
@@ -427,7 +313,7 @@ await storage.saveNormal(
 );
 ```
 
-Custom boxes suit multi-tenant apps (separate storage per user or organization), feature isolation, cache vs. persistent data separation, and workspace management.
+The `encrypted` flag of the box decides encryption, not the method: `saveSecure` into a box with `encrypted: false` stores plain data. Set `lazy: true` to load values only when they are read.
 
 ## Platform Setup
 
@@ -435,13 +321,12 @@ This package uses `flutter_secure_storage` for key management, which needs platf
 
 ### Android
 
-In `android/app/build.gradle`, set minimum SDK to 23+ for security features (18+ for basic storage):
+In `android/app/build.gradle`, set the minimum SDK to 24 or higher, which `flutter_secure_storage` 11 requires:
 
 ```gradle
 android {
     defaultConfig {
-        minSdkVersion 23  // Required for FreeRASP security features
-        // minSdkVersion 18  // Minimum for basic storage without security
+        minSdkVersion 24
     }
 }
 ```
@@ -567,35 +452,18 @@ If `VaultStorageInitializationError` persists:
 Install required system dependencies:
 
 ```bash
-sudo apt-get install libsecret-1-dev libjsoncpp-dev
+sudo apt-get install libsecret-1-dev
 ```
 
-For runtime: `libsecret-1-0` and `libjsoncpp1`
+For runtime: `libsecret-1-0` and a keyring service, which most desktops include.
 
 ### Windows
 
 No additional setup needed.
 
-**How Secure Storage Works on Windows:**
-- Windows uses **DPAPI (Data Protection API)** to encrypt the master encryption key (via `flutter_secure_storage`)
-- The encrypted key is stored in a file at: `%APPDATA%\<app_name>\flutter_secure_storage.dat`
-- Your data is encrypted with AES-256-GCM in Hive boxes on disk
-- DPAPI ties encryption to your Windows user account, blocking other users and machines
-- DPAPI storage outperforms Windows Credential Manager and scales to large apps
-- The key file (`hive_encryption_key`) is stored inside the encrypted `.dat` file, not in Windows Credential Manager
+`flutter_secure_storage` encrypts the master key with **DPAPI (Data Protection API)**, which ties it to your Windows user account. The key is in `flutter_secure_storage.dat` in the app support directory, typically `C:\Users\<username>\AppData\Roaming\<app_name>\`, not in Windows Credential Manager.
 
-**Note:** `readAll` and `deleteAll` operations have limitations on Windows due to `flutter_secure_storage` constraints.
-
-**Debug: Finding the encrypted file on Windows:**
-
-To find the encryption key file, use the example app:
-
-1. Run the example app: `cd example && flutter run -d windows`
-2. Click the "Show Storage Location" button
-3. The dialog will show you the exact path, typically:
-   - `C:\Users\<username>\AppData\Roaming\<app_name>\flutter_secure_storage.dat`
-
-You can also programmatically get this path using `path_provider`:
+To find that file, use the "Show Storage Location" button of the example app (`cd example && flutter run -d windows`), or `path_provider`:
 ```dart
 import 'package:path_provider/path_provider.dart';
 import 'dart:io';
@@ -610,7 +478,7 @@ print('File exists: ${await encryptedKeyFile.exists()}');
 
 The package uses WebCrypto on web:
 
-- Use HTTPS in production; consider adding Strict-Transport-Security headers
+- Works only on HTTPS or localhost
 - Data is browser/domain specific and non-portable
 - Auto-downloads on file retrieval
 
@@ -619,7 +487,11 @@ Recommended header:
 Strict-Transport-Security: max-age=31536000; includeSubDomains
 ```
 
-Before running your app, initialise the service in `main.dart`:
+## Usage
+
+Vault Storage has no state management dependency. Use it with Riverpod, Bloc, Provider, GetX, or direct instantiation.
+
+### Initialise in main()
 
 ```dart
 import 'package:flutter/material.dart';
@@ -655,48 +527,9 @@ class MyApp extends StatelessWidget {
 }
 ```
 
-## Usage
-
-Vault Storage has no state management dependency. Use it with Riverpod, Bloc, Provider, GetX, or direct instantiation.
-
-### Basic Usage
-
-```dart
-import 'package:vault_storage/vault_storage.dart';
-
-class StorageManager {
-  static IVaultStorage? _instance;
-
-  static Future<IVaultStorage> get instance async {
-    if (_instance != null) return _instance!;
-    final s = VaultStorage.create();
-    await s.init();
-    return _instance = s;
-  }
-}
-
-// Usage example
-Future<void> example() async {
-  final storage = await StorageManager.instance;
-
-  await storage.saveSecure(key: 'api_key', value: 'my_secret_key');
-  final value = await storage.get<String>('api_key', isSecure: true);
-  debugPrint('Retrieved API key: $value');
-}
-```
-
 ### Using with Riverpod
 
-```yaml
-dependencies:
-  vault_storage: ^2.0.0
-  flutter_riverpod: ^2.5.0
-  riverpod_annotation: ^2.3.3
-
-dev_dependencies:
-  build_runner: ^2.4.7
-  riverpod_generator: ^2.3.9
-```
+Add `flutter_riverpod` and `riverpod_annotation` (version 3 or later of Riverpod), and `build_runner` and `riverpod_generator` as dev dependencies.
 
 Create your provider file: `lib/providers/storage_provider.dart`
 
@@ -707,7 +540,7 @@ import 'package:vault_storage/vault_storage.dart';
 part 'storage_provider.g.dart';
 
 @Riverpod(keepAlive: true)
-Future<IVaultStorage> vaultStorage(VaultStorageRef ref) async {
+Future<IVaultStorage> vaultStorage(Ref ref) async {
   final implementation = VaultStorage.create();
   await implementation.init();
   ref.onDispose(() async => implementation.dispose());
@@ -817,41 +650,15 @@ Future<void> handleFileStorage(IVaultStorage storage) async {
 }
 ```
 
-On web, `getFile()` auto-downloads using a filename derived from the stored extension. Custom download filenames are not supported in this API.
+On web, `getFile()` auto-downloads using a filename made from the file id and the stored extension. Custom download filenames are not supported in this API.
 
 ### Platform-Specific Behaviour
 
 The package handles platform differences automatically:
 
-- **File retrieval**: Web auto-downloads and returns `Uint8List`; native returns `Uint8List` directly
 - **File storage (native)**: Files saved in the app's documents directory
 - **File storage (web)**: File bytes stored as `Uint8List` in Hive boxes (browser storage). Legacy base64 data from v3.x is read automatically.
 - **MIME types (web)**: Inferred from file extensions for downloads. Unknown types default to `application/octet-stream`.
-
-### Initialisation in main()
-
-```dart
-import 'package:flutter/material.dart';
-import 'package:vault_storage/vault_storage.dart';
-
-late final IVaultStorage vaultStorage;
-
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
-  // Initialise storage
-  vaultStorage = VaultStorage.create();
-  await vaultStorage.init();
-  debugPrint('Storage initialised successfully');
-
-  runApp(const MyApp());
-}
-
-// Use the service anywhere in your app
-Future<void> useStorage() async {
-  await vaultStorage.saveSecure(key: 'api_key', value: 'my_secret_key');
-}
-```
 
 ## Error Handling
 
@@ -872,15 +679,18 @@ try {
 }
 ```
 
+`VaultStorageError` also covers `VaultStorageDeleteError`, `VaultStorageDisposalError`, `UnsupportedPlatformError`, `BoxNotFoundError`, and `AmbiguousKeyError`. Threats throw `SecurityThreatException`, which is not a `VaultStorageError`.
+
 ## Storage Management
 
 ```dart
-// Delete a key from both storages
+// Delete a key from normal, secure, and custom boxes
 await vaultStorage.delete('api_key');
 
 // Clear storages
 await vaultStorage.clearNormal();
 await vaultStorage.clearSecure();
+await vaultStorage.clearAll(); // everything, with files and the master key
 
 // Inspect keys
 final keys = await vaultStorage.keys(includeFiles: true);
@@ -891,34 +701,6 @@ await vaultStorage.dispose();
 
 ## Performance Tuning
 
-### V4.0 Performance Improvements
-
-V4.0 uses a custom Hive TypeAdapter for internal storage metadata:
-
-**What changed:**
-- Per-entry overhead: ~36 bytes (old Map wrapper) to 2 bytes (TypeAdapter)
-- One fewer Map allocation and two fewer string lookups on every read/write
-- File metadata stored as binary — no JSON encode/decode round-trip
-- Web file bytes stored as `Uint8List` directly — no base64 encode/decode per file save/read
-- WASM int warning from hive_ce v2.9.0 eliminated
-
-**Migration:**
-- Fully automatic — v2.x and v3.x data still read correctly
-- Cannot downgrade to v3.x after writing new entries
-
-### V3.0 Performance Improvements
-
-V3.0 reads Lists and Maps 20-50x faster:
-
-- 40-item list: 1000ms to 20ms read time (50x)
-- 100-item list: 2500ms to 50ms read time (50x)
-- Automatic — no code changes needed
-
-**Migration:**
-- Fully automatic — existing code works as-is
-- Backward compatible — reads v2.x data without issues
-- Cannot downgrade to v2.x after upgrade (v3.x). Cannot downgrade to v3.x after v4.x upgrade.
-
 ### Configurable Thresholds
 
 Defaults suit most workloads. Override if needed:
@@ -927,75 +709,46 @@ Defaults suit most workloads. Override if needed:
 // Optional: customize performance thresholds when creating the storage
 final storage = VaultStorage.create(
   config: const VaultStorageConfig(
-    jsonIsolateThreshold: 15000, // chars
-    base64IsolateThreshold: 100000, // bytes
-    secureFileStreamingThresholdBytes: 1 * 1024 * 1024, // 1MB
+    jsonIsolateThreshold: 15000, // chars, default 10000
+    primitiveStringThreshold: 2000, // chars, default 1000
+    base64IsolateThreshold: 100000, // bytes, default 50000
+    secureFileStreamingThresholdBytes: 1 * 1024 * 1024, // default 2MB
+    secureFileStreamingChunkSizeBytes: 1 * 1024 * 1024, // default 2MB
   ),
 );
 ```
 
 ### Background Processing
 
-Background isolates handle heavy operations:
-- **JSON serialization/deserialization**: For objects larger than the threshold
-- **Base64 encoding/decoding**: For files larger than the threshold  
-- **Encryption/decryption**: All secure operations run in the background
-- **File I/O**: Large files are streamed to prevent memory spikes
-
-The UI thread stays responsive during large operations.
+On native platforms, background isolates handle:
+- **JSON**: For values larger than the threshold
+- **Base64**: For data larger than the threshold
+- **Secure files**: Encryption and decryption; files above the streaming threshold are encrypted in chunks
 
 ## Troubleshooting
 
 ### Common Initialisation Errors
 
-#### "Failed to create/decode secure key"
+#### "Failed to get/create secure key"
 
 This happens when `flutter_secure_storage` cannot access the platform's secure storage:
 
 **macOS**: Ensure keychain entitlements are configured (see Platform Setup above)
 
-**Android**: Check that minSdkVersion >= 18 and consider disabling auto-backup
+**Android**: Check that minSdkVersion >= 24 and consider disabling auto-backup
 
 **Solution**: Verify platform setup and restart after changes
 
 #### App Crashes on First Launch
 
-If the app crashes during storage initialisation:
-
-1. Check that all platform requirements are met
-2. Ensure proper error handling in your `main()` function:
-
-```dart
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  
-  final storage = VaultStorage.create();
-  try {
-    await storage.init();
-    runApp(MyApp(storage: storage));
-  } on VaultStorageError catch (e) {
-    debugPrint('Storage initialisation failed: ${e.message}');
-    runApp(MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: Text('Storage initialisation failed: ${e.message}'),
-        ),
-      ),
-    ));
-  }
-}
-```
+Check that all platform requirements are met, and catch `VaultStorageError` around `init()` as in [Initialise in main()](#initialise-in-main).
 
 #### Web Storage Issues
 
 For web applications:
-- Ensure HTTPS is enabled for production
+- Ensure HTTPS is enabled
 - Check browser compatibility with WebCrypto
 - Verify that local storage is enabled
-
-### Debug Mode
-
-On failure, check console output — the package logs detailed error messages.
 
 ## Testing
 
@@ -1009,7 +762,7 @@ flutter test
 
 - **`hive_ce_flutter`**: Local storage database
 - **`flutter_secure_storage`**: Secure key storage
-- **`cryptography_plus`**: AES-GCM encryption
+- **`cryptography_plus`**: AES-GCM encryption of files
 - **`web`**: Modern web APIs for web downloads
 - **`freerasp`**: Optional runtime security monitoring and jailbreak detection (Android/iOS only)
 

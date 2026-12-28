@@ -1,4 +1,4 @@
-# Written by `hard-eng install`, sha256:d1801d356c01af5c. Keep your own jobs in another file.
+# Written by `hard-eng install`, sha256:1e59871aef43c502. Keep your own jobs in another file.
 name: ci
 
 on:
@@ -92,7 +92,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A machine of your own can keep this folder between jobs. Then nothing loads the store.
+      # A machine of your own can keep this folder between jobs. Then nothing loads or fills the store:
+      # sending the tools over a home line can take longer than this job has.
       - name: See what this machine keeps
         id: machine
         run: |
@@ -107,7 +108,7 @@ jobs:
           fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tools
-        if: steps.machine.outputs.tools != 'kept'
+        if: steps.machine.outputs.tools == ''
         with:
           path: |
             ~/.local/share/hard-eng/programs
@@ -123,7 +124,7 @@ jobs:
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: faults
-        if: steps.machine.outputs.faults != 'kept'
+        if: steps.machine.outputs.tools == ''
         with:
           path: ~/.local/share/hard-eng/advisories
           key: advisories-${{ runner.os }}-${{ steps.day.outputs.day }}
@@ -161,7 +162,7 @@ jobs:
             echo "faults=kept" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.machine.outputs.tools != 'kept'
+        if: steps.machine.outputs.tools == ''
         with:
           path: |
             ~/.local/share/hard-eng/programs
@@ -205,7 +206,7 @@ jobs:
         id: day
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.job == 'check' && steps.machine.outputs.faults != 'kept' # verify reads no fault list.
+        if: github.job == 'check' && steps.machine.outputs.tools == '' # verify reads no fault list.
         with:
           path: ~/.local/share/hard-eng/advisories
           key: advisories-${{ runner.os }}-${{ steps.day.outputs.day }}
