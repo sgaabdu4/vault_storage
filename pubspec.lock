@@ -345,10 +345,10 @@ packages:
     dependency: "direct dev"
     description:
       name: hive_ce
-      sha256: "819e229ef6136ddd34709072b8d69a67613e81bee0c0cd4c48ef30804cad805a"
+      sha256: "760e22782d5851a672e8909162cdd10d78f48ddb9f6f5f866d356321ebc68ca6"
       url: "https://pub.dev"
     source: hosted
-    version: "2.26.2"
+    version: "2.26.3"
   hive_ce_flutter:
     dependency: "direct main"
     description:

@@ -21,7 +21,7 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_secure_storage: ^11.2.0
-  hive_ce_flutter: ">=2.3.4 <2.4.0" # 2.4.0 imports dart:io via material_ui, breaking web/WASM.
+  hive_ce_flutter: ^2.6.2
 
 flutter:
   uses-material-design: true
