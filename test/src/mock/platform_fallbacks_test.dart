@@ -28,7 +28,7 @@ void main() {
 
   test('unsupported security runtime starts without reporting a false threat', () async {
     final threats = <String>[];
-    final callbacks = security.ThreatCallback(onJailbreak: () => threats.add('jailbreak'));
+    final callbacks = security.ThreatCallback(onPrivilegedAccess: () => threats.add('jailbreak'));
     const config = security.TalsecConfig(
       androidConfig: security.AndroidConfig(
         packageName: 'com.example.test',
