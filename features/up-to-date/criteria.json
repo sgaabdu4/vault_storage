@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "outcome": "The package is tested, and its example built, with the current Hive packages.",
+  "scope": "Moves hive_ce to 2.26.3, hive_ce_flutter in the example from 2.3.4 to 2.6.2 and setup-dart to 1.9.0. The library code, the version of the package and its allowed ranges stay.",
+  "undo": "Revert the commits of this request. No step outside Git.",
+  "criteria": [
+    {
+      "id": "example-starts",
+      "text": "The example app starts with its storage ready.",
+      "proof": { "kind": "pin", "file": "example/test/main_test.dart", "test": "main starts the demo app with its storage ready" }
+    },
+    {
+      "id": "example-values",
+      "text": "A person picks a stored key in the example and sees its value.",
+      "proof": { "kind": "pin", "file": "example/test/app/my_app_test.dart", "test": "selecting a stored key from the dropdown retrieves its value" }
+    },
+    {
+      "id": "old-plain-data",
+      "text": "Plain values that version 5 stored are still read.",
+      "proof": { "kind": "pin", "file": "test/src/v5_data_compatibility_test.dart", "test": "reads the plain values" }
+    },
+    {
+      "id": "old-secure-data",
+      "text": "Secure values that version 5 stored are still read.",
+      "proof": { "kind": "pin", "file": "test/src/v5_data_compatibility_test.dart", "test": "reads the secure values" }
+    }
+  ]
+}
