@@ -93,7 +93,9 @@ await storage.saveSecure(key: 'api_key', value: 'secret');
 | --- | --- | --- |
 | `VaultSecurityConfig.development(...)` | Nothing | Yes |
 | `VaultSecurityConfig.production(...)` | Jailbreak, tampering, hooks, debugging, unofficial stores | No |
-| `VaultSecurityConfig(...)` | What you set | Off by default |
+| `VaultSecurityConfig(...)` | Jailbreak, tampering and hooks, unless you change it | Off by default |
+
+The plain `VaultSecurityConfig(...)` watches nothing until you set `enableRaspProtection: true`.
 
 `development` and `production` take the same callbacks and app identifiers. `watcherMail` is required for `production`.
 
