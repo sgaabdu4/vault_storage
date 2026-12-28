@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "outcome": "An app can choose that an iPhone or Android phone whose storage key is lost starts with empty secure storage in place of an error at each start.",
+  "scope": "A new option of VaultStorage.create, startEmptyIfKeyIsLost, off by default. It covers only the two encrypted boxes of this package, on iPhone and Android, in the documents folder of the app or below it. The app that turns it on promises that no other code writes to these boxes that only one engine or isolate opens the storage, and that all objects use the same setting; the README says so. With the option on, starts in one isolate wait for each other. Stays an error on purpose: a custom box, one record in all, damage at the start of a file, a first record of more than 1 MiB, and with one record left a stop of the app within the renaming or a compaction. The version becomes 6.1.0, and a merge publishes it.",
+  "undo": "Revert this request and publish the next version. A published version stays on pub.dev; it can only be retracted. Renamed files keep their new name.",
+  "criteria": [
+    {
+      "id": "off-is-as-before",
+      "text": "Without the option a lost key is an error, no other file is touched than Hive itself touches, and none changes.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "without the option a lost key is an error, and no other file is touched"
+      }
+    },
+    {
+      "id": "good-storage",
+      "text": "A good storage touches the same files with the option as without it.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a good storage touches the same files with the option as without it"
+      }
+    },
+    {
+      "id": "starts-empty",
+      "text": "With the option the storage starts empty and the old files stand aside.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "one value and one file show a lost key together, and both boxes stand aside"
+      }
+    },
+    {
+      "id": "other-platforms",
+      "text": "On Windows, Linux and macOS nothing is renamed.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "on Windows, Linux and macOS: an error, and nothing is renamed"
+      }
+    },
+    {
+      "id": "shared-folder",
+      "text": "In a folder that apps can share nothing is renamed.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a folder that apps can share: an error, and nothing is renamed on a phone"
+      }
+    },
+    {
+      "id": "custom-box",
+      "text": "A custom box with a lost key stays in place, with an error.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a custom box with a lost key: an error, and its file stays"
+      }
+    },
+    {
+      "id": "key-store-throws",
+      "text": "A key store that throws gives an error, and the data is there afterwards.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a key store that throws: an error, and the data is there afterwards"
+      }
+    },
+    {
+      "id": "one-value",
+      "text": "One value alone proves nothing: an error, and nothing changes.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "one value alone proves no lost key: an error, and nothing is touched"
+      }
+    },
+    {
+      "id": "damaged",
+      "text": "A file that is damaged at its start gives an error, and nothing changes.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a damaged file: an error, and nothing is touched"
+      }
+    },
+    {
+      "id": "small-reading",
+      "text": "A box of more than 11 MB is judged by at most 2 MiB of it.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a large box is judged by its first records only"
+      }
+    },
+    {
+      "id": "half-way",
+      "text": "When one file cannot be renamed the other goes back to its place.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a file that cannot be renamed: the other one goes back to its place"
+      }
+    },
+    {
+      "id": "two-instances",
+      "text": "Two objects in one isolate that start at once keep what is saved, with a lost or an absent key.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "two objects that start at once keep what is saved, with a lost or an absent key"
+      }
+    },
+    {
+      "id": "web",
+      "text": "A browser never renames files.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/storage/lost_key_files_test.dart",
+        "test": "a browser never renames files, also one that says it is a phone"
+      }
+    },
+    {
+      "id": "new-phone",
+      "text": "Two objects on a new phone share one key.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "two objects on a new phone share one key"
+      }
+    },
+    {
+      "id": "next-in-line",
+      "text": "A start that fails lets the next one go on.",
+      "proof": {
+        "kind": "test",
+        "file": "test/src/start_empty_test.dart",
+        "test": "a start that fails lets the next one go on"
+      }
+    }
+  ]
+}
