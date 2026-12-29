@@ -187,7 +187,7 @@ Add to your `pubspec.yaml`:
 ```yaml
 dependencies:
   # ... other dependencies
-  vault_storage: ^6.0.0 # Replace with the latest version
+  vault_storage: ^6.1.0 # Replace with the latest version
 ```
 
 Then run:
@@ -698,6 +698,28 @@ final keys = await vaultStorage.keys(includeFiles: true);
 // Dispose (e.g., on shutdown)
 await vaultStorage.dispose();
 ```
+
+### Start empty when the key is lost
+
+When the key store loses the master key, the secure data can never be read again, and `init` throws at every start. An app that can load its data from a server can start with empty secure storage instead:
+
+```dart
+final storage = VaultStorage.create(startEmptyIfKeyIsLost: true);
+```
+
+It is off by default. **Turn it on only when a server holds the data**, and when your app keeps these conditions:
+
+- No other code writes to `secure_box` and `secure_files_box`, the two encrypted boxes of this package.
+- Only one Flutter engine or isolate opens the storage. A background isolate that opens it too can lose data.
+- All `VaultStorage` objects of the app are created with the same setting of this option.
+
+It works on iPhone and Android, in the documents folder of the app or a folder below it. Everywhere else, and with a `storageDirectory` that is a whole path or holds `..`, it does nothing, because another app can keep files there.
+
+After the two boxes failed to open, `init` looks at their first two records. When at least two records show the same other key and nothing is in doubt, the files get another name in the same folder, such as `secure_box.unreadable-1`, and empty boxes take their place. The renamed files stay encrypted, and nothing reads or deletes them. The encrypted content of files saved with `saveSecureFile` stays in the documents folder too. Normal storage and custom boxes stay as they are. An encrypted custom box whose key is lost still makes `init` throw.
+
+In doubt `init` throws as without the option and renames nothing: a key store that throws, damage at the start of a file, a single record in all, or a first record of more than 1 MiB.
+
+Two rare cases also stay an error, or need a second start, because the app must have stopped at one exact moment: between the renaming of the two files, or while Hive compacted `secure_files_box` before the key was lost, which leaves a `secure_files_box.hivec`. The next start repairs them when two or more records are left in that box, and with one record `init` keeps throwing.
 
 ## Performance Tuning
 

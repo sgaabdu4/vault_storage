@@ -8,14 +8,7 @@ extension VaultStorageInitialization on VaultStorageImpl {
         await startRaspProtection(config);
       }
 
-      await Hive.initFlutter(_storageDirectory);
-      _registerAdapters();
-      final key = await getOrCreateSecureKey();
-      await openBoxes(key);
-
-      if (_customBoxConfigs.isNotEmpty) {
-        await _openCustomBoxes(_customBoxConfigs, key);
-      }
+      await (_startEmptyIfKeyIsLost ? _startsInTurn.run(_openStorage) : _openStorage());
 
       isVaultStorageReady = true;
     } catch (e, stackTrace) {
@@ -25,6 +18,17 @@ extension VaultStorageInitialization on VaultStorageImpl {
         VaultStorageInitializationError('Failed to initialize vault storage', e),
         stackTrace,
       );
+    }
+  }
+
+  Future<void> _openStorage() async {
+    await Hive.initFlutter(_storageDirectory);
+    _registerAdapters();
+    final key = await getOrCreateSecureKey();
+    await (_startEmptyIfKeyIsLost ? _openBoxesOrStartEmpty(key) : openBoxes(key));
+
+    if (_customBoxConfigs.isNotEmpty) {
+      await _openCustomBoxes(_customBoxConfigs, key);
     }
   }
 
@@ -89,6 +93,19 @@ extension VaultStorageInitialization on VaultStorageImpl {
         stackTrace,
       );
     }
+  }
+
+  Future<void> _openBoxesOrStartEmpty(List<int> key) async {
+    try {
+      await openBoxes(key);
+      return;
+    } on VaultStorageInitializationError {
+      final files = await LostKeyFiles.of(_storageDirectory);
+      if (files == null) rethrow;
+      files.setAsideIfLost(key);
+    }
+    // In doubt nothing was set aside, and this throws the same error again.
+    await openBoxes(key);
   }
 
   /// Open custom boxes defined by user

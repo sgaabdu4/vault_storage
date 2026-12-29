@@ -16,6 +16,24 @@ class File {
 
   File(this.path);
 
+  bool get isAbsolute => false;
+
+  bool existsSync() {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
+  int lengthSync() {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
+  File renameSync(String newPath) {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
+  RandomAccessFile openSync() {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
   Future<bool> exists() async {
     throw const UnsupportedPlatformError('File operations are not supported on the web.');
   }
@@ -55,6 +73,14 @@ class IOSink {
 
 /// Minimal stub of RandomAccessFile used in native-only code paths.
 class RandomAccessFile {
+  Uint8List readSync(int bytes) {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
+  void closeSync() {
+    throw const UnsupportedPlatformError('File operations are not supported on the web.');
+  }
+
   Future<Uint8List> read(int bytes) async {
     throw const UnsupportedPlatformError('File operations are not supported on the web.');
   }

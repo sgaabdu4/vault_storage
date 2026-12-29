@@ -8,6 +8,11 @@ void main() {
   test('browser filesystem fallbacks reject every native file operation', () async {
     final file = files.File('unsupported.bin');
     expect(file.path, 'unsupported.bin');
+    expect(file.isAbsolute, isFalse);
+    expect(file.existsSync, throwsA(isA<UnsupportedPlatformError>()));
+    expect(file.lengthSync, throwsA(isA<UnsupportedPlatformError>()));
+    expect(() => file.renameSync('other'), throwsA(isA<UnsupportedPlatformError>()));
+    expect(file.openSync, throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(file.exists(), throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(file.readAsBytes(), throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(file.writeAsBytes([1, 2]), throwsA(isA<UnsupportedPlatformError>()));
@@ -18,6 +23,8 @@ void main() {
     expect(() => sink.add([1]), throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(sink.close(), throwsA(isA<UnsupportedPlatformError>()));
     final reader = files.RandomAccessFile();
+    expect(() => reader.readSync(1), throwsA(isA<UnsupportedPlatformError>()));
+    expect(reader.closeSync, throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(reader.read(1), throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(reader.close(), throwsA(isA<UnsupportedPlatformError>()));
     await expectLater(
